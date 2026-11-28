@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// The environment variable that holds the socket path.
 pub const SOCKET_ENV: &str = "PROXIMA_SOCKET";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     /// Run a command. Replies `"ok"` once it is queued (it runs right after).

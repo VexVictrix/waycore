@@ -1,9 +1,10 @@
 //! Backends connect Proxima to a screen and input devices.
 //!
-//! - [`winit`]: runs Proxima as a window inside your current desktop. Used for
-//!   development until M4.
-//! - `udev` (M4): real hardware through DRM/KMS, libinput and libseat.
+//! - [`winit`]: runs Proxima as a window inside your current desktop, for
+//!   development.
+//! - [`udev`]: real hardware through DRM/KMS, libinput and libseat.
 
+pub mod udev;
 pub mod winit;
 
 use smithay::{
@@ -13,6 +14,8 @@ use smithay::{
         renderer::{ImportDma, gles::GlesRenderer},
     },
     desktop::{Space, Window},
+    input::keyboard::LedState,
+    output::Output,
     reexports::wayland_server::DisplayHandle,
     wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState},
 };
@@ -22,6 +25,7 @@ use crate::Proxima;
 /// The active backend. Chosen at startup; lives in [`Proxima`].
 pub enum Backend {
     Winit(winit::WinitData),
+    Udev(udev::UdevData),
 }
 
 impl Backend {
@@ -34,6 +38,8 @@ impl Backend {
                 space.map_output(&data.output, (0, 0));
                 init_dmabuf_global(dh, data.backend.renderer(), dmabuf);
             }
+            // Monitors get their globals as they're found (`udev::register`).
+            Self::Udev(data) => init_dmabuf_global(dh, &mut data.gpu.renderer, dmabuf),
         }
     }
 
@@ -42,6 +48,7 @@ impl Backend {
     pub fn is_nested(&self) -> bool {
         match self {
             Self::Winit(_) => true,
+            Self::Udev(_) => false,
         }
     }
 
@@ -49,13 +56,46 @@ impl Backend {
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         match self {
             Self::Winit(data) => data.backend.renderer(),
+            Self::Udev(data) => &mut data.gpu.renderer,
         }
     }
 
-    /// Asks for a new frame to be drawn as soon as the display is ready.
-    pub fn schedule_render(&mut self) {
+    /// Switches to another VT. Only on hardware; nested, the host owns VTs.
+    pub fn change_vt(&mut self, vt: i32) {
+        if let Self::Udev(data) = self {
+            data.change_vt(vt);
+        }
+    }
+
+    /// Caps Lock / Num Lock lights on real keyboards.
+    pub fn set_leds(&mut self, leds: LedState) {
+        if let Self::Udev(data) = self {
+            data.set_leds(leds);
+        }
+    }
+
+    /// Switches a monitor's mode. Nested, the mode is the window's size.
+    pub fn set_output_mode(&mut self, output: &Output, spec: proxima_config::ModeSpec) {
         match self {
-            Self::Winit(data) => data.backend.window().request_redraw(),
+            Self::Winit(_) => tracing::debug!("output modes can't be set nested; resize the window instead"),
+            Self::Udev(data) => data.set_mode(output, spec),
+        }
+    }
+
+    /// Re-applies touchpad and mouse settings (after a config reload).
+    pub fn apply_input_config(&mut self, config: &proxima_config::Input) {
+        if let Self::Udev(data) = self {
+            data.apply_input_config(config);
+        }
+    }
+}
+
+impl Proxima {
+    /// Draws a new frame as soon as each display is ready.
+    pub fn schedule_render(&mut self) {
+        match &mut self.backend {
+            Backend::Winit(data) => data.backend.window().request_redraw(),
+            Backend::Udev(_) => udev::render_all(self),
         }
     }
 }

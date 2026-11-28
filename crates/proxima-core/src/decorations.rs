@@ -37,6 +37,8 @@ struct DecoKey {
     focused: bool,
     maximized: bool,
     size: Size,
+    /// Pixels per logical pixel of the window's monitor (rounded up).
+    scale: i32,
 }
 
 /// A window's current server-side frame.
@@ -70,6 +72,16 @@ impl Proxima {
                 focused: info.focused,
                 maximized: info.maximized,
                 size: info.rect.size(),
+                // Drawn at the highest scale of the monitors it's on, so
+                // it's sharp on HiDPI screens (and downscaled elsewhere).
+                scale: self
+                    .space
+                    .outputs_for_element(&window)
+                    .iter()
+                    .map(|o| o.current_scale().fractional_scale().ceil() as i32)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1),
             };
             if self
                 .windows
@@ -87,8 +99,9 @@ impl Proxima {
                 host.deco_draw(world, commands, &info, &mut canvas)
                     .then_some((layout, canvas))
             });
+            let scale = key.scale;
             let decoration = drawn.map(|(layout, canvas)| Decoration {
-                strips: self.deco_rasterizer.rasterize(&canvas, layout.insets),
+                strips: self.deco_rasterizer.rasterize(&canvas, layout.insets, scale),
                 layout,
                 key,
             });
@@ -109,11 +122,13 @@ pub struct DecoRasterizer {
 }
 
 impl DecoRasterizer {
-    /// Draws the canvas into one buffer per non-empty inset strip.
+    /// Draws the canvas into one buffer per non-empty inset strip, at
+    /// `scale` pixels per logical pixel.
     pub fn rasterize(
         &mut self,
         canvas: &Canvas,
         insets: Insets,
+        scale: i32,
     ) -> Vec<(Point<i32, Logical>, MemoryRenderBuffer)> {
         let Size { w, h } = canvas.size();
         let side_h = h - insets.top - insets.bottom;
@@ -127,10 +142,10 @@ impl DecoRasterizer {
             .into_iter()
             .filter(|r| r.w > 0 && r.h > 0)
             .filter_map(|strip| {
-                let mut pixmap = Pixmap::new(strip.w as u32, strip.h as u32)?;
+                let mut pixmap = Pixmap::new((strip.w * scale) as u32, (strip.h * scale) as u32)?;
                 for primitive in canvas.primitives() {
                     if intersects(bounds(primitive), strip) {
-                        self.draw(&mut pixmap, primitive, -strip.x, -strip.y);
+                        self.draw(&mut pixmap, primitive, -strip.x, -strip.y, scale);
                     }
                 }
                 // tiny-skia stores premultiplied RGBA bytes, which DRM calls
@@ -138,8 +153,8 @@ impl DecoRasterizer {
                 let buffer = MemoryRenderBuffer::from_slice(
                     pixmap.data(),
                     Fourcc::Abgr8888,
-                    (strip.w, strip.h),
-                    1,
+                    (strip.w * scale, strip.h * scale),
+                    scale,
                     Transform::Normal,
                     None,
                 );
@@ -148,9 +163,10 @@ impl DecoRasterizer {
             .collect()
     }
 
-    /// Draws one primitive, shifted by (`dx`, `dy`).
-    fn draw(&mut self, pixmap: &mut Pixmap, primitive: &Primitive, dx: i32, dy: i32) {
-        let id = SkTransform::identity();
+    /// Draws one primitive, shifted by (`dx`, `dy`) logical pixels, at `scale`.
+    fn draw(&mut self, pixmap: &mut Pixmap, primitive: &Primitive, dx: i32, dy: i32, scale: i32) {
+        // Shapes are given in logical pixels; the transform scales them.
+        let id = SkTransform::from_scale(scale as f32, scale as f32);
         let fill = |pixmap: &mut Pixmap, r: Rect, color: Color| {
             if let Some(rect) =
                 tiny_skia::Rect::from_xywh((r.x + dx) as f32, (r.y + dy) as f32, r.w as f32, r.h as f32)
@@ -208,12 +224,15 @@ impl DecoRasterizer {
                 size,
                 color,
                 max_width,
-            } => self.draw_text(pixmap, *pos, text, *size, *color, *max_width, dx, dy),
+            } => {
+                let at = proxima_plugin_api::Point::new((pos.x + dx) * scale, (pos.y + dy) * scale);
+                self.draw_text(pixmap, at, text, *size * scale as f32, *color, *max_width * scale);
+            }
             other => tracing::debug!(?other, "decoration primitive not supported yet"),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Draws a line of text; everything here is in *pixels* (already scaled).
     fn draw_text(
         &mut self,
         pixmap: &mut Pixmap,
@@ -222,8 +241,6 @@ impl DecoRasterizer {
         size: f32,
         color: Color,
         max_width: i32,
-        dx: i32,
-        dy: i32,
     ) {
         if text.is_empty() || max_width <= 0 {
             return;
@@ -254,12 +271,9 @@ impl DecoRasterizer {
                 return;
             }
             let px = Color::rgba(c.r(), c.g(), c.b(), c.a());
-            if let Some(rect) = tiny_skia::Rect::from_xywh(
-                (pos.x + x + dx) as f32,
-                (pos.y + y + dy) as f32,
-                w as f32,
-                h as f32,
-            ) {
+            if let Some(rect) =
+                tiny_skia::Rect::from_xywh((pos.x + x) as f32, (pos.y + y) as f32, w as f32, h as f32)
+            {
                 pixmap.fill_rect(rect, &paint(px), id, None);
             }
         });
@@ -329,7 +343,7 @@ mod tests {
             bottom: 10,
             left: 5,
         };
-        let strips = DecoRasterizer::default().rasterize(&canvas, insets);
+        let strips = DecoRasterizer::default().rasterize(&canvas, insets, 1);
         let offsets: Vec<_> = strips.iter().map(|(p, _)| (p.x, p.y)).collect();
         assert_eq!(offsets, vec![(0, 0), (0, 130), (0, 30), (105, 30)]);
     }
@@ -339,7 +353,7 @@ mod tests {
         let canvas = Canvas::new(Size::new(100, 100));
         assert!(
             DecoRasterizer::default()
-                .rasterize(&canvas, Insets::ZERO)
+                .rasterize(&canvas, Insets::ZERO, 1)
                 .is_empty()
         );
     }

@@ -97,15 +97,17 @@ pub fn register(
         .insert_source(winit_loop, |event, _, state| match event {
             WinitEvent::Resized { size, .. } => {
                 tracing::debug!(?size, "winit window resized");
-                let Backend::Winit(data) = &mut state.backend;
+                let Backend::Winit(data) = &mut state.backend else {
+                    return;
+                };
                 let mode = Mode {
                     size,
                     refresh: REFRESH_MHZ,
                 };
                 data.output.change_current_state(Some(mode), None, None, None);
                 data.output.set_preferred(mode);
-                // The usable area changed: let the window manager react.
-                state.rearrange();
+                // The usable area changed: place outputs and windows again.
+                state.apply_output_layout();
                 state.queue_redraw();
             }
             WinitEvent::Redraw => render(state),
@@ -122,7 +124,9 @@ fn render(state: &mut Proxima) {
     if let Err(err) = try_render(state) {
         tracing::error!(?err, "failed to render a frame");
     }
-    let Backend::Winit(data) = &state.backend;
+    let Backend::Winit(data) = &state.backend else {
+        return;
+    };
     let output = data.output.clone();
     // Even when nothing changed on screen, clients waiting for a frame
     // callback must get one, or they would stop drawing.
@@ -144,7 +148,9 @@ fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
         ipc,
         ..
     } = state;
-    let Backend::Winit(data) = backend;
+    let Backend::Winit(data) = backend else {
+        return Ok(());
+    };
 
     // Buffer age: how many frames old the back buffer's contents are. Lets the
     // damage tracker skip pixels that are still correct. 0 means "unknown,

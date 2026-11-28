@@ -197,6 +197,7 @@ A `render_elements!` macro defines one `ProximaRenderElement` enum over the elem
 - **winit (development).** `winit::init::<GlesRenderer>()` returns a window plus renderer; input arrives as winit events. One fake output matches the window size.
 - **udev (hardware).** `LibSeatSession::new()` obtains device access from logind or seatd. `UdevBackend` enumerates GPUs and watches hot-plug. Per GPU: open via the session, create `DrmDevice`, `GbmDevice`, an EGL display, a `GlesRenderer`, and per connected monitor a `DrmCompositor` on a free CRTC. Input: `Libinput::new_with_udev(LibinputSessionInterface::from(session))` + `udev_assign_seat`, wrapped in `LibinputInputBackend`. Session pause/activate events handle VT switching (Ctrl+Alt+F2).
 - **Reference code.** anvil (full-featured) and smallvil (minimal) in the Smithay repo are the best study material; read smallvil first.
+- **As built in M4.** `proxima` picks the backend itself: nested when `WAYLAND_DISPLAY` or `DISPLAY` is set, hardware otherwise; `--backend winit|udev` overrides. The udev backend drives monitors from the primary GPU only, with a plain `GlesRenderer` (no `MultiRenderer`); hybrid laptops whose external ports hang off a second GPU are post-MVP. It renders only when something changed: a monitor with a queued frame waits for that frame's vblank before drawing the next, and when a redraw had no damage, waiting clients get their frame callback one refresh later (so a client committing nothing can't spin the loop). Scan-out uses 8-bit formats; overlay planes are disabled on NVIDIA, as in anvil. Monitor plug and unplug come from udev "changed" events and `DrmScanner`. Decorations are rasterized at the highest scale of the monitors a window is on, so they stay sharp on HiDPI screens.
 
 ## 5. Plugin system
 
@@ -277,6 +278,7 @@ pub trait InputFilter: Plugin {
 | Outputs | `OutputAdded`, `OutputRemoved`, `OutputModeChanged`, `UsableAreaChanged` |
 | Input | `KeyPressed`, `KeyReleased`, `PointerButton`, `PointerMotion` (opt-in, high volume), `Gesture` (later) |
 | Session | `Startup`, `ConfigReloaded`, `ShutdownRequested`, `ClientConnected`, `ClientDisconnected` |
+| Outputs (built) | `OutputAdded`, `OutputRemoved` (M4) |
 | Layer shell | `LayerSurfaceMapped`, `LayerSurfaceUnmapped` |
 
 Events are queued as state changes and delivered once per event-loop iteration, after the change is complete, so a plugin never sees a half-updated world.
@@ -307,7 +309,7 @@ pub enum Command {
 
 Commands are validated and applied by the core in order. Invalid ones (closed window, unknown output) return an error to the caller instead of panicking.
 
-M3 implements everything above except `SetOutputConfig` (M4), `SetKeymap`, `BindKey` and `Plugin` (later; keybindings live in the `keybinds` plugin's config for now). `SetState` supports maximize; fullscreen and minimize come with M6's taskbar protocols. Commands are logged and skipped when their window is gone.
+M3 implements everything above except `SetOutputConfig` (added in M4), `SetKeymap`, `BindKey` and `Plugin` (later; keybindings live in the `keybinds` plugin's config for now). `SetState` supports maximize; fullscreen and minimize come with M6's taskbar protocols. Commands are logged and skipped when their window is gone.
 
 ### External API (tier 3)
 
@@ -366,7 +368,7 @@ D-Bus is a message bus for local IPC. Programs connect to a bus daemon (dbus-dae
 4. **Export.** Call `org.freedesktop.DBus.UpdateActivationEnvironment` on the session bus and `org.freedesktop.systemd1.Manager.SetEnvironment` on the systemd user manager, both via `zbus` (no subprocesses). This is what `dbus-update-activation-environment --systemd …` does.
 5. **Session target (optional, systemd).** Start `proxima-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
 6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Proxima's environment directly.
-7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session.
+7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session. Logging out sends SIGTERM; Proxima receives SIGTERM, SIGINT and SIGHUP through the event loop and quits cleanly, so this cleanup runs. The signals are blocked before any thread starts (threads inherit the mask, and a thread without it would be killed by the signal's default action), and unblocked again in every spawned app. If `systemd --user` already had any of the variables (another session of the same user, e.g. GNOME on another VT), Proxima remembers those values and restores them on exit instead of unsetting them.
 
 ### Nested sessions
 
@@ -495,15 +497,19 @@ Exit: the window manager, decorations and keybindings are built-in plugins selec
 
 ### M4 — Real hardware
 
-Exit: choose "Proxima" in GDM/SDDM, log in, land in Proxima with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works.
+Exit: choose "Proxima" in GDM/SDDM, log in, land in Proxima with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works. **Not yet verified:** the code is complete and builds, but it has only been run nested. It needs a test from a TTY and from GDM (see "Trying it on hardware" below).
 
-- [ ] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer`
-- [ ] `DrmCompositor` per connector; mode selection; hot-plug of monitors
-- [ ] libinput backend; seat assignment; touchpad settings (tap, natural scroll) from config
-- [ ] VT switching: pause/resume on session events
-- [ ] Output layout and scale from config; `SetOutputConfig` command
-- [ ] `proxima.desktop` session file; `proxima-session` wrapper script; systemd target
-- [ ] Crash safety net: panic hook restores the TTY and logs to `$XDG_STATE_HOME/proxima/`
+- [x] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer` (`backend/udev.rs`; primary GPU only)
+- [x] `DrmCompositor` per connector (via `DrmOutputManager`); mode selection (config, else the monitor's preferred mode); hot-plug of monitors
+- [x] libinput backend; seat assignment; touchpad settings (tap, natural scroll, disable-while-typing, speed) and mouse settings from `[input.touchpad]` / `[input.mouse]`, re-applied on reload. Keyboard LEDs follow Caps Lock / Num Lock. Relative pointer motion is clamped to the monitors and also sent as raw motion (`relative_motion`) for games
+- [x] VT switching: pause/resume on session events; Ctrl+Alt+F1...F12 is handled by the core before any plugin, so no plugin can lock you in
+- [x] Output layout and scale from config (`[output."DP-1"]`: `mode`, `position`, `scale`, `transform`; unlisted monitors go left to right in name order), applied live on reload; `SetOutputConfig` command (overrides last until the next reload). Checked nested: scale 2 applied live
+- [x] `proxima.desktop` session file; `proxima-session` wrapper script (starts `dbus-run-session` when there's no session bus); `proxima-session.target`, started after the environment export and stopped on exit; `resources/install.sh`
+- [x] Crash safety net: every panic is logged with a backtrace; on hardware the log goes to `$XDG_STATE_HOME/proxima/proxima.log` (previous run: `proxima.log.old`). The VT is restored by logind/seatd when Proxima exits, even by panicking. SIGTERM/SIGINT/SIGHUP quit cleanly (verified nested)
+
+**Also in M4.** Middle-click paste toggles live on reload (decision 11): turning it off disables the global and takes primary-selection focus away from every app; turning it on creates a fresh global. Frame callbacks now go only to windows on the monitor that drew (windows on no monitor get them from the first one), so apps on two monitors don't redraw twice as often.
+
+**Trying it on hardware.** Build with `cargo build --release --workspace`. From a TTY (Ctrl+Alt+F3, log in): run `target/release/proxima` (it picks the udev backend when no desktop is running); Ctrl+Alt+F2 (or whichever VT GDM is on) goes back, Super+Shift+E quits. For the login screen: `sudo resources/install.sh`, log out, choose "Proxima". If anything goes wrong, the log is in `~/.local/state/proxima/proxima.log`. NVIDIA's driver needs kernel modesetting (`nvidia-drm.modeset=1`, the default on recent drivers) for GBM; `cat /sys/module/nvidia_drm/parameters/modeset` should say `Y`.
 
 ### M5 — XWayland
 
@@ -538,7 +544,8 @@ proxima/
 ├── proxima/                   # the binary: main.rs, CLI flags, backend selection
 ├── crates/
 │   ├── proxima-core/          # Proxima state, Smithay handlers, input, rendering, WindowRegistry
-│   │   ├── src/backend/       # winit.rs, udev.rs
+│   │   ├── src/backend/       # winit.rs (nested), udev.rs (hardware: DRM, libinput, libseat)
+│   │   ├── src/outputs.rs     # monitor layout, mode, scale, rotation from config
 │   │   ├── src/handlers/      # one file per protocol: compositor.rs, xdg_shell.rs, ...
 │   │   ├── src/input.rs       # process_input_event, keybindings, Mod key
 │   │   ├── src/grabs/         # MoveSurfaceGrab, ResizeSurfaceGrab
@@ -565,6 +572,7 @@ proxima/
 │   ├── proxima.desktop        # -> /usr/share/wayland-sessions/
 │   ├── proxima-session        # wrapper script
 │   ├── proxima-session.target # systemd user target
+│   ├── install.sh             # installs binaries, session file and target
 │   ├── proxima-portals.conf   # -> /usr/share/xdg-desktop-portal/
 │   └── default-config.toml
 └── docs/

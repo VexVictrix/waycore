@@ -165,8 +165,15 @@ impl Proxima {
         let time = self.start_time.elapsed();
         // Off-screen surfaces get at most one callback per second.
         let throttle = Some(Duration::from_secs(1));
+        let first = self.space.outputs().next() == Some(output);
         for window in self.space.elements() {
-            window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+            // Only windows on this monitor: with several monitors, a window
+            // would otherwise get callbacks at the sum of their refresh rates.
+            // Windows on no monitor at all get theirs from the first one.
+            let outputs = self.space.outputs_for_element(window);
+            if outputs.contains(output) || (outputs.is_empty() && first) {
+                window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+            }
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor_status {
             send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));

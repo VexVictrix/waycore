@@ -27,7 +27,7 @@ repeat_delay = 600
 repeat_rate = 25
 
 [clipboard]
-# Middle-click paste (select text to copy, middle-click to paste).
+# Middle-click paste (select text to copy, middle-click to paste). Applies live.
 # Off by default: apps aren't offered the protocol unless this is true.
 primary_selection = false
 
@@ -62,3 +62,24 @@ observers = []
 # inactive_text = "#a89cb8ff"
 # border = "#120c1cff"
 # force = false                 # true: ask every app for server-side decorations
+
+[input.touchpad]
+# Real hardware only; ignored when nested.
+tap = true                  # tap to click
+natural_scroll = false      # content follows the fingers
+disable_while_typing = true
+accel_speed = 0.0           # -1.0 (slow) to 1.0 (fast)
+
+[input.mouse]
+natural_scroll = false
+accel_speed = 0.0
+
+# Monitors, by connector name (`proximactl outputs` lists them). All optional;
+# unlisted monitors use their preferred mode, scale 1, left to right.
+# Applied live when you save this file.
+#
+# [output."DP-1"]
+# mode = "2560x1440@144"     # or "2560x1440"
+# position = [0, 0]          # logical pixels; default: right of the previous one
+# scale = 1.0                # whole numbers look sharpest for now
+# transform = "normal"       # 90, 180, 270, flipped, flipped-90, ...

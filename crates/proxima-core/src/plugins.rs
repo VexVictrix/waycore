@@ -216,12 +216,51 @@ impl Proxima {
         if old.input.keyboard != self.config.input.keyboard {
             self.apply_keyboard_config();
         }
-        if old.clipboard != self.config.clipboard {
-            tracing::warn!("clipboard settings take effect after restarting Proxima");
+        if old.input != self.config.input {
+            self.backend.apply_input_config(&self.config.input);
         }
+        if old.clipboard.primary_selection != self.config.clipboard.primary_selection {
+            self.set_primary_selection(self.config.clipboard.primary_selection);
+        }
+        // Overrides from SetOutputConfig last until the file is reloaded.
+        self.output_overrides.clear();
+        self.apply_output_layout();
         self.restart_plugins();
         self.plugins.queue_event(Event::ConfigReloaded);
         tracing::info!(path = %path.display(), "config reloaded");
+    }
+
+    /// Turns middle-click paste on or off live (decision 11).
+    ///
+    /// Off: the global is disabled, so no app can start using it, and no app
+    /// gets primary-selection focus, so none can read it. Apps that bound it
+    /// earlier keep their (now inert) objects. On: a fresh global.
+    pub fn set_primary_selection(&mut self, enabled: bool) {
+        use smithay::wayland::selection::primary_selection::{PrimarySelectionState, set_primary_focus};
+        if enabled == self.primary_selection_enabled {
+            return;
+        }
+        if let Some(old) = &self.primary_selection_state {
+            self.display_handle.disable_global::<Self>(old.global());
+        }
+        if enabled {
+            self.primary_selection_state = Some(PrimarySelectionState::new::<Self>(&self.display_handle));
+            self.primary_selection_enabled = true;
+            let client = self
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .and_then(|s| {
+                    self.display_handle
+                        .get_client(smithay::reexports::wayland_server::Resource::id(&s))
+                        .ok()
+                });
+            set_primary_focus(&self.display_handle, &self.seat, client);
+        } else {
+            self.primary_selection_enabled = false;
+            set_primary_focus(&self.display_handle, &self.seat, None);
+        }
+        tracing::info!(enabled, "middle-click paste");
     }
 
     fn apply_keyboard_config(&mut self) {

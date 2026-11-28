@@ -132,8 +132,12 @@ pub struct Proxima {
     /// `wl_data_device_manager`: clipboard and drag-and-drop.
     pub data_device_state: DataDeviceState,
     /// `zwp_primary_selection_device_manager_v1`: middle-click paste. `None`
-    /// (no global at all) unless `clipboard.primary_selection = true`.
+    /// (no global at all) until `clipboard.primary_selection = true`. Once
+    /// created it stays, so apps that bound it never hit a missing state;
+    /// turning the option off disables the global instead.
     pub primary_selection_state: Option<PrimarySelectionState>,
+    /// Whether middle-click paste is on right now (see `set_primary_selection`).
+    pub primary_selection_enabled: bool,
     /// `zwp_linux_dmabuf_v1`: buffers in GPU memory. The global itself is
     /// created by the backend, which knows the renderer's formats.
     pub dmabuf_state: DmabufState,
@@ -183,6 +187,9 @@ pub struct Proxima {
     /// The pointer button held right now and where it went down. Interactive
     /// move/resize commands start grabs from it.
     pub pointer_press: Option<(u32, Point<f64, Logical>)>,
+    /// Monitor settings set by `Command::SetOutputConfig`, by output name.
+    /// They win over the config file until it's reloaded.
+    pub output_overrides: HashMap<String, proxima_config::Output>,
     /// `proximactl screenshot` requests waiting for the next frame: IPC
     /// client id and the PNG path.
     pub screenshot_requests: Vec<(u64, PathBuf)>,
@@ -277,6 +284,7 @@ impl Proxima {
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_enabled: primary_selection_state.is_some(),
             primary_selection_state,
             dmabuf_state: DmabufState::new(),
             viewporter_state,
@@ -301,6 +309,7 @@ impl Proxima {
             pointer_press: None,
             suppressed_buttons: Vec::new(),
             screenshot_requests: Vec::new(),
+            output_overrides: HashMap::new(),
             commands: VecDeque::new(),
             suppressed_keys: Vec::new(),
             needs_redraw: true,
@@ -361,7 +370,7 @@ impl Proxima {
         self.popups.cleanup();
         self.refresh_decorations();
         if std::mem::take(&mut self.needs_redraw) {
-            self.backend.schedule_render();
+            self.schedule_render();
         }
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!(?err, "failed to flush clients");

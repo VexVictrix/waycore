@@ -107,6 +107,7 @@ impl Proxima {
                     self.set_maximized(&w, want);
                 }
             }
+            Command::SetOutputConfig(id, config) => self.set_output_config(id, config),
             Command::BeginInteractiveMove(id) => match (window(self, id), self.pointer_press) {
                 (Some(w), Some((button, location))) => self.start_move(&w, button, location),
                 (Some(_), None) => tracing::debug!(%id, "interactive move needs a held pointer button"),
@@ -234,10 +235,16 @@ fn spawn(cmd: &[String], extra_env: &[(String, String)], session_env: &[(String,
         .stdin(Stdio::null());
 
     // SAFETY: the closure runs in the forked child before `exec`. It only
-    // calls `fork`, `setsid` and `_exit`, which are async-signal-safe, and
-    // touches no memory shared with the parent.
+    // calls `sigprocmask`, `fork`, `setsid` and `_exit`, which are
+    // async-signal-safe, and touches no memory shared with the parent.
     unsafe {
         command.pre_exec(|| {
+            // Proxima blocks SIGTERM/SIGINT/SIGHUP to receive them through
+            // the event loop; children inherit the mask, so unblock them all
+            // again or the app couldn't be stopped with a signal.
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
             match libc::fork() {
                 -1 => return Err(std::io::Error::last_os_error()),
                 // The middle process: exit right away; the grandchild runs on.

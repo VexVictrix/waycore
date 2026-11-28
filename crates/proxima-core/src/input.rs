@@ -7,7 +7,11 @@
 //!   one). A filter that consumes a key turns it into commands, and the
 //!   client never sees it. Everything else goes to the focused window.
 //! - **Pointer motion** moves the cursor and gives pointer focus to the
-//!   surface under it. Over a server-side frame, no client has focus.
+//!   surface under it. Over a server-side frame, no client has focus. Mice
+//!   report relative motion (libinput, on hardware); the nested window
+//!   reports absolute positions.
+//! - **Ctrl+Alt+F1...F12** switches VTs on hardware, before any plugin sees
+//!   it: losing that would lock you into the session.
 //! - **Buttons** also pass the input filters first (Mod+drag lives in the
 //!   `keybinds` plugin). Then a click focuses and raises the window under the
 //!   cursor (click-to-focus), and a click on its frame runs the frame
@@ -18,20 +22,30 @@ use proxima_plugin_api::{
 };
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, InputTime,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{FilterResult, ModifiersState, xkb},
-        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
+        keyboard::{FilterResult, Keysym, ModifiersState, xkb},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent},
     },
-    utils::SERIAL_COUNTER,
+    utils::{Logical, Point, SERIAL_COUNTER},
 };
 
 use crate::{
     Proxima,
     state::{Under, window_id},
 };
+
+/// The VT a key switches to: xkb maps Ctrl+Alt+F1...F12 to the keysyms
+/// XF86Switch_VT_1...12.
+fn vt_for(syms: &[Keysym]) -> Option<i32> {
+    const FIRST: u32 = 0x1008_FE01; // XF86Switch_VT_1
+    syms.iter()
+        .map(|s| s.raw())
+        .find(|raw| (FIRST..FIRST + 12).contains(raw))
+        .map(|raw| (raw - FIRST + 1) as i32)
+}
 
 fn modifiers(mods: &ModifiersState) -> Modifiers {
     Modifiers {
@@ -47,11 +61,11 @@ impl Proxima {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event } => self.on_key::<I>(event),
+            InputEvent::PointerMotion { event } => self.on_pointer_motion::<I>(event),
             InputEvent::PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<I>(event),
             InputEvent::PointerButton { event } => self.on_pointer_button::<I>(event),
             InputEvent::PointerAxis { event } => self.on_pointer_axis::<I>(event),
-            // Relative motion arrives with libinput (M4); touch, tablets and
-            // gestures are post-MVP.
+            // Touch, tablets and gestures are post-MVP.
             _ => {}
         }
     }
@@ -75,6 +89,13 @@ impl Proxima {
                     return FilterResult::Intercept(());
                 }
                 return FilterResult::Forward;
+            }
+            if !state.backend.is_nested()
+                && let Some(vt) = vt_for(&keysym.modified_syms())
+            {
+                state.backend.change_vt(vt);
+                state.suppressed_keys.push(code.raw());
+                return FilterResult::Intercept(());
             }
             // The key's unshifted symbol in the first Latin layout, so
             // bindings stay on the same physical keys with any layout.
@@ -100,6 +121,28 @@ impl Proxima {
         });
     }
 
+    /// A mouse or touchpad moved (hardware): move the cursor by the delta,
+    /// kept on the monitors, and tell apps that want raw motion (games).
+    fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let location = self.clamp_to_outputs(pointer.current_location() + event.delta());
+        self.pointer_moved(location, event.time());
+        let focus = self.surface_under(location);
+        pointer.relative_motion(
+            self,
+            focus,
+            &RelativeMotionEvent {
+                delta: event.delta(),
+                delta_unaccel: event.delta_unaccel(),
+                time: event.time(),
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// The nested window reports where the pointer is, as a fraction of the window.
     fn on_pointer_motion_absolute<I: InputBackend>(&mut self, event: I::PointerMotionAbsoluteEvent) {
         let Some(output) = self.space.outputs().next() else {
             return;
@@ -107,12 +150,18 @@ impl Proxima {
         let Some(output_geo) = self.space.output_geometry(output) else {
             return;
         };
+        let location = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+        self.pointer_moved(location, event.time());
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.frame(self);
+        }
+    }
+
+    /// Moves the cursor and updates pointer focus. The caller sends `frame`.
+    fn pointer_moved(&mut self, location: Point<f64, Logical>, time: InputTime) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-
-        // Absolute events come as a fraction of the window; scale to the output.
-        let location = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
         let under = self.under(location);
         if matches!(under, Some(Under::Decoration { .. })) && !pointer.is_grabbed() {
             // No client owns the pointer over a frame, so none will set the
@@ -129,10 +178,9 @@ impl Proxima {
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
-                time: event.time(),
+                time,
             },
         );
-        pointer.frame(self);
         // The cursor moved, so the screen changed.
         self.queue_redraw();
     }
@@ -271,5 +319,19 @@ impl Proxima {
         }
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vt_keysyms() {
+        let vt = |raw| vt_for(&[Keysym::new(raw)]);
+        assert_eq!(vt(0x1008_FE01), Some(1));
+        assert_eq!(vt(0x1008_FE0C), Some(12));
+        assert_eq!(vt(0x1008_FE0D), None);
+        assert_eq!(vt(0x61), None);
     }
 }

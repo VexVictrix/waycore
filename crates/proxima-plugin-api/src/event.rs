@@ -43,6 +43,10 @@ pub enum Event {
     OutputAdded {
         output: OutputInfo,
     },
+    /// A monitor was unplugged.
+    OutputRemoved {
+        id: crate::OutputId,
+    },
     /// A [`DecoAction::Custom`](crate::DecoAction::Custom) region was clicked.
     DecorationClicked {
         id: WindowId,
@@ -62,6 +66,7 @@ impl Event {
             Self::WindowAppIdChanged { .. } => "window_app_id_changed",
             Self::FocusChanged { .. } => "focus_changed",
             Self::OutputAdded { .. } => "output_added",
+            Self::OutputRemoved { .. } => "output_removed",
             Self::DecorationClicked { .. } => "decoration_clicked",
         }
     }

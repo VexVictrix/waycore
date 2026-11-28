@@ -16,6 +16,7 @@ proxima-plugin-api.workspace = true
 proxima-plugin-host.workspace = true
 serde_json.workspace = true
 png.workspace = true
+smithay-drm-extras.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
 tracing.workspace = true
@@ -26,7 +27,11 @@ zbus.workspace = true
 workspace = true
 features = [
     "backend_winit",    # nested development backend (a window in your desktop)
-    "backend_drm",      # DRM types; needed for linux-dmabuf feedback
+    "backend_drm",      # DRM/KMS: driving monitors directly (M4)
+    "backend_gbm",      # GBM: allocating scan-out buffers on the GPU
+    "backend_udev",     # finding GPUs and noticing hot-plugged monitors
+    "backend_libinput", # keyboards, mice and touchpads on real hardware
+    "backend_session_libseat", # device access through logind or seatd
     "renderer_gl",      # GlesRenderer
     "wayland_frontend", # the Wayland protocol server side
     "desktop",          # Space, Window, PopupManager

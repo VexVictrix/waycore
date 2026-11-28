@@ -30,6 +30,90 @@ pub struct Config {
     /// Each plugin's own settings, `[plugin.<name>]`. Proxima doesn't look
     /// inside; the plugin parses its table itself.
     pub plugin: BTreeMap<String, toml::Table>,
+    /// Monitor settings by connector name, `[output."DP-1"]`. Run
+    /// `proximactl outputs` to see the names.
+    pub output: BTreeMap<String, Output>,
+}
+
+/// One monitor's settings. Everything is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Output {
+    /// `"WIDTHxHEIGHT"` or `"WIDTHxHEIGHT@HZ"`, e.g. `"2560x1440@144"`.
+    /// Default: the monitor's preferred mode.
+    pub mode: Option<String>,
+    /// Top-left corner in the global layout, logical pixels. Default: to the
+    /// right of the previous monitor.
+    pub position: Option<[i32; 2]>,
+    /// 1.0, 1.5, 2.0, ... Default 1.0. Apps render sharply only at whole
+    /// numbers until fractional scaling (post-MVP).
+    pub scale: Option<f64>,
+    /// `"normal"`, `"90"`, `"180"`, `"270"`, `"flipped"`, `"flipped-90"`,
+    /// `"flipped-180"` or `"flipped-270"`. Rotation is counter-clockwise.
+    pub transform: Option<String>,
+}
+
+/// A parsed `mode` string.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModeSpec {
+    pub width: i32,
+    pub height: i32,
+    /// Refresh rate in Hz, if given.
+    pub refresh: Option<f64>,
+}
+
+impl ModeSpec {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (size, refresh) = match s.split_once('@') {
+            Some((size, hz)) => (size, Some(hz.trim().trim_end_matches("Hz").parse::<f64>().ok()?)),
+            None => (s, None),
+        };
+        let (w, h) = size.trim().split_once('x')?;
+        let (width, height) = (w.parse().ok()?, h.parse().ok()?);
+        (width > 0 && height > 0).then_some(Self {
+            width,
+            height,
+            refresh,
+        })
+    }
+}
+
+/// The transform names `Output::transform` accepts.
+pub const TRANSFORMS: &[&str] = &[
+    "normal",
+    "90",
+    "180",
+    "270",
+    "flipped",
+    "flipped-90",
+    "flipped-180",
+    "flipped-270",
+];
+
+impl Output {
+    fn validate(&self, name: &str) -> Result<(), String> {
+        if let Some(mode) = &self.mode
+            && ModeSpec::parse(mode).is_none()
+        {
+            return Err(format!(
+                "output {name:?}: mode {mode:?} is not like \"1920x1080\" or \"1920x1080@60\""
+            ));
+        }
+        if let Some(scale) = self.scale
+            && !(0.25..=8.0).contains(&scale)
+        {
+            return Err(format!("output {name:?}: scale {scale} is outside 0.25 to 8"));
+        }
+        if let Some(t) = &self.transform
+            && !TRANSFORMS.contains(&t.as_str())
+        {
+            return Err(format!(
+                "output {name:?}: transform {t:?} is not one of {}",
+                TRANSFORMS.join(", ")
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Which plugins fill which role (DESIGN.md section 6).
@@ -85,15 +169,53 @@ impl Default for Programs {
 pub struct Clipboard {
     /// Middle-click paste ("primary selection": selecting text copies it,
     /// middle-click pastes it). Off by default: the protocol isn't even
-    /// offered to apps unless this is `true`. Takes effect at startup.
+    /// offered to apps unless this is `true`. Applies live on reload.
     pub primary_selection: bool,
 }
 
 /// Input device settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Input {
     pub keyboard: Keyboard,
+    /// Touchpads (on real hardware; ignored when nested).
+    pub touchpad: Touchpad,
+    /// Mice and other pointers that aren't touchpads.
+    pub mouse: Mouse,
+}
+
+/// Touchpad settings, applied through libinput.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Touchpad {
+    /// Tap with one finger to click (two: right click, three: middle).
+    pub tap: bool,
+    /// Content follows the fingers, like on a phone.
+    pub natural_scroll: bool,
+    /// Ignore the touchpad briefly while typing.
+    pub disable_while_typing: bool,
+    /// Pointer speed, from -1.0 (slow) to 1.0 (fast).
+    pub accel_speed: f64,
+}
+
+impl Default for Touchpad {
+    fn default() -> Self {
+        Self {
+            tap: true,
+            natural_scroll: false,
+            disable_while_typing: true,
+            accel_speed: 0.0,
+        }
+    }
+}
+
+/// Mouse settings, applied through libinput.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mouse {
+    pub natural_scroll: bool,
+    /// Pointer speed, from -1.0 (slow) to 1.0 (fast).
+    pub accel_speed: f64,
 }
 
 /// Keyboard layout and key repeat.
@@ -136,9 +258,27 @@ impl Default for Keyboard {
 }
 
 impl Config {
-    /// Parses a config from TOML text.
-    pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+    /// Parses a config from TOML text and checks values serde can't
+    /// (mode strings, ranges).
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (name, output) in &self.output {
+            output.validate(name)?;
+        }
+        for (what, speed) in [
+            ("touchpad", self.input.touchpad.accel_speed),
+            ("mouse", self.input.mouse.accel_speed),
+        ] {
+            if !(-1.0..=1.0).contains(&speed) {
+                return Err(format!("input.{what}.accel_speed {speed} is outside -1.0 to 1.0"));
+            }
+        }
+        Ok(())
     }
 
     /// The default config file path: `$XDG_CONFIG_HOME/proxima/config.toml`,
@@ -300,6 +440,44 @@ mod tests {
         std::fs::write(&broken, "[programs\n").unwrap();
         assert!(Config::try_load(&broken).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn outputs_and_input_devices_parse() {
+        let config = Config::from_toml(
+            r#"
+            [input.touchpad]
+            natural_scroll = true
+
+            [output."DP-1"]
+            mode = "2560x1440@143.9"
+            position = [0, 0]
+            scale = 1.5
+            transform = "90"
+            "#,
+        )
+        .unwrap();
+        assert!(config.input.touchpad.tap, "defaults kept");
+        assert!(config.input.touchpad.natural_scroll);
+        let dp = &config.output["DP-1"];
+        assert_eq!(
+            ModeSpec::parse(dp.mode.as_deref().unwrap()),
+            Some(ModeSpec {
+                width: 2560,
+                height: 1440,
+                refresh: Some(143.9)
+            })
+        );
+        assert_eq!(dp.position, Some([0, 0]));
+    }
+
+    #[test]
+    fn bad_output_values_are_rejected() {
+        assert!(Config::from_toml("[output.X]\nmode = \"big\"").is_err());
+        assert!(Config::from_toml("[output.X]\nscale = 0").is_err());
+        assert!(Config::from_toml("[output.X]\ntransform = \"sideways\"").is_err());
+        assert!(Config::from_toml("[input.mouse]\naccel_speed = 3.0").is_err());
+        assert_eq!(ModeSpec::parse("1920x1080").map(|m| m.refresh), Some(None));
     }
 
     #[test]

@@ -24,9 +24,21 @@ use zbus::blocking::Connection;
 /// The variables Proxima sets for its session.
 pub struct SessionEnv {
     vars: Vec<(String, String)>,
-    /// Names exported to systemd, to unset again on exit.
+    /// Names exported to systemd, to clean up again on exit.
     exported_to_systemd: Vec<String>,
+    /// What systemd had for those names before (`NAME=value`), to restore
+    /// on exit. Another session of the same user (GNOME on another VT)
+    /// shares `systemd --user`; unsetting its WAYLAND_DISPLAY would break it.
+    systemd_previous: Vec<String>,
+    /// `proxima-session.target` was started and must be stopped on exit.
+    target_started: bool,
 }
+
+/// The optional systemd user target for a Proxima session (DESIGN.md
+/// section 8, step 5). It binds `graphical-session.target`, so user
+/// services that wait for a graphical session (portals, notification
+/// daemons, polkit agents) start with Proxima and stop with it.
+pub const SESSION_TARGET: &str = "proxima-session.target";
 
 /// Where to export the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +84,8 @@ impl SessionEnv {
         Self {
             vars,
             exported_to_systemd: Vec::new(),
+            systemd_previous: Vec::new(),
+            target_started: false,
         }
     }
 
@@ -149,6 +163,18 @@ impl SessionEnv {
         }
 
         if targets.systemd {
+            let names: Vec<&str> = self.vars.iter().map(|(k, _)| k.as_str()).collect();
+            self.systemd_previous = systemd_environment(&connection)
+                .into_iter()
+                .filter(|kv| kv.split_once('=').is_some_and(|(k, _)| names.contains(&k)))
+                .collect();
+            if !self.systemd_previous.is_empty() {
+                tracing::warn!(
+                    previous = ?self.systemd_previous,
+                    "systemd --user already has session variables (another session of yours is running?); \
+                     they'll be restored when Proxima exits"
+                );
+            }
             let assignments: Vec<String> = self.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
             match connection.call_method(
                 Some("org.freedesktop.systemd1"),
@@ -160,6 +186,7 @@ impl SessionEnv {
                 Ok(_) => {
                     tracing::info!("exported the session environment to systemd --user");
                     self.exported_to_systemd = self.vars.iter().map(|(k, _)| k.clone()).collect();
+                    self.target_started = systemd_unit(&connection, "StartUnit", SESSION_TARGET);
                 }
                 // Expected without systemd (seatd/elogind systems).
                 Err(err) => tracing::info!(%err, "systemd --user not available; skipped"),
@@ -176,22 +203,69 @@ impl Drop for SessionEnv {
     /// goes away with Proxima anyway, and on a real login the next compositor
     /// overwrites them.
     fn drop(&mut self) {
+        if self.target_started
+            && let Ok(connection) = Connection::session()
+        {
+            systemd_unit(&connection, "StopUnit", SESSION_TARGET);
+        }
         if self.exported_to_systemd.is_empty() {
             return;
         }
-        let names = std::mem::take(&mut self.exported_to_systemd);
+        let previous = std::mem::take(&mut self.systemd_previous);
+        // Unset only what wasn't there before; put back what was.
+        let names: Vec<String> = std::mem::take(&mut self.exported_to_systemd)
+            .into_iter()
+            .filter(|name| !previous.iter().any(|kv| kv.starts_with(&format!("{name}="))))
+            .collect();
         let result = Connection::session().and_then(|connection| {
             connection.call_method(
                 Some("org.freedesktop.systemd1"),
                 "/org/freedesktop/systemd1",
                 Some("org.freedesktop.systemd1.Manager"),
-                "UnsetEnvironment",
-                &(names,),
+                "UnsetAndSetEnvironment",
+                &(names, previous),
             )
         });
         match result {
             Ok(_) => tracing::info!("removed the session environment from systemd --user"),
             Err(err) => tracing::warn!(%err, "failed to unset the systemd environment"),
+        }
+    }
+}
+
+/// systemd's current user environment, as `NAME=value` strings.
+fn systemd_environment(connection: &Connection) -> Vec<String> {
+    let reply = connection.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.systemd1.Manager", "Environment"),
+    );
+    reply
+        .ok()
+        .and_then(|msg| msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+        .and_then(|value| Vec::<String>::try_from(value).ok())
+        .unwrap_or_default()
+}
+
+/// Starts or stops a systemd user unit. Returns whether it worked; a missing
+/// unit file is normal (not installed) and only logged.
+fn systemd_unit(connection: &Connection, method: &str, unit: &str) -> bool {
+    match connection.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.systemd1.Manager"),
+        method,
+        &(unit, "replace"),
+    ) {
+        Ok(_) => {
+            tracing::info!(unit, method, "systemd user unit");
+            true
+        }
+        Err(err) => {
+            tracing::info!(unit, method, %err, "systemd user unit not available; skipped");
+            false
         }
     }
 }
@@ -244,6 +318,20 @@ mod tests {
                 dbus: true,
                 systemd: false
             }
+        );
+    }
+
+    /// Reads (never writes) the real systemd user environment. Ignored by
+    /// default: it needs a running `systemd --user`.
+    #[test]
+    #[ignore]
+    fn reads_systemd_environment() {
+        let connection = Connection::session().unwrap();
+        let env = systemd_environment(&connection);
+        assert!(
+            env.iter()
+                .any(|kv| kv.starts_with("PATH=") || kv.starts_with("HOME=")),
+            "{env:?}"
         );
     }
 

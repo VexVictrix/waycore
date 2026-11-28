@@ -51,6 +51,11 @@ impl SeatHandler for Proxima {
         self.queue_redraw();
     }
 
+    /// Caps Lock or Num Lock changed: light the keyboard LEDs.
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, leds: smithay::input::keyboard::LedState) {
+        self.backend.set_leds(leds);
+    }
+
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         tracing::debug!(?focused, "keyboard focus changed");
         // Popups also take keyboard focus; only toplevels count for plugins.
@@ -68,7 +73,7 @@ impl SeatHandler for Proxima {
         // Only the focused client may read the clipboard.
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
-        if self.primary_selection_state.is_some() {
+        if self.primary_selection_enabled {
             set_primary_focus(&self.display_handle, seat, client);
         }
     }

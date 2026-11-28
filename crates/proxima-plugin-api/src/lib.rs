@@ -22,7 +22,7 @@ mod geometry;
 mod input;
 mod plugin;
 
-pub use command::{Command, WindowStateChange};
+pub use command::{Command, OutputConfig, WindowStateChange};
 pub use context::{Context, PluginConfig, Settings, World};
 pub use deco::{Canvas, Color, DecoAction, DecoLayout, DecoMode, DecoRegion, Insets, Primitive};
 pub use event::Event;

@@ -49,8 +49,13 @@ proxima-keybinds = { path = "plugins/keybinds" }
 # Bump it deliberately, in its own commit.
 # Pinned: 2026-11-26, "xdg_foreign: allow the compositor to export toplevels".
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "46643d204d61eef18bfb17faa814559af70504ed", default-features = false }
+# Connector scanning and EDID (monitor make/model) for the udev backend. Same rev.
+smithay-drm-extras = { git = "https://github.com/Smithay/smithay.git", rev = "46643d204d61eef18bfb17faa814559af70504ed" }
 
 anyhow = "1"
+# Smithay re-exports calloop; this only adds the `signals` feature (SIGTERM on
+# logout) to that same calloop. Keep the version in step with Smithay's.
+calloop = { version = "0.14", features = ["signals"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Edges, Point, Rect, WindowId};
+use crate::{Edges, OutputId, Point, Rect, WindowId};
 
 /// Something the compositor should do.
 ///
@@ -13,7 +13,7 @@ use crate::{Edges, Point, Rect, WindowId};
 ///
 /// In JSON (IPC) a command looks like `{"spawn": {"cmd": ["foot"]}}`,
 /// `"quit"` or `{"close": 3}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Command {
@@ -51,6 +51,21 @@ pub enum Command {
     BeginInteractiveMove(WindowId),
     /// Start resizing a window from these edges with the held pointer button.
     BeginInteractiveResize(WindowId, Edges),
+    /// Change a monitor's mode, position, scale or rotation. Fields left
+    /// `None` keep their current value. Lasts until the config is reloaded.
+    SetOutputConfig(OutputId, OutputConfig),
+}
+
+/// Monitor settings for [`Command::SetOutputConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    /// Width, height and optionally refresh rate (Hz).
+    pub mode: Option<(i32, i32, Option<f64>)>,
+    pub position: Option<Point>,
+    pub scale: Option<f64>,
+    /// `"normal"`, `"90"`, `"180"`, `"270"`, `"flipped"`, `"flipped-90"`, ...
+    pub transform: Option<String>,
 }
 
 /// A change of window state for [`Command::SetState`].
@@ -85,6 +100,16 @@ mod tests {
         assert_eq!(
             parse(r#"{"set_state":[3,"toggle_maximize"]}"#),
             Command::SetState(WindowId(3), WindowStateChange::ToggleMaximize)
+        );
+        assert_eq!(
+            parse(r#"{"set_output_config":[1,{"scale":2.0}]}"#),
+            Command::SetOutputConfig(
+                OutputId(1),
+                OutputConfig {
+                    scale: Some(2.0),
+                    ..Default::default()
+                }
+            )
         );
     }
 }

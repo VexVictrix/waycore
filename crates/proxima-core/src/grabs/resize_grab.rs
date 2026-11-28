@@ -36,6 +36,17 @@ pub struct Edges {
     pub right: bool,
 }
 
+impl From<proxima_plugin_api::Edges> for Edges {
+    fn from(e: proxima_plugin_api::Edges) -> Self {
+        Self {
+            top: e.top,
+            bottom: e.bottom,
+            left: e.left,
+            right: e.right,
+        }
+    }
+}
+
 impl From<xdg_toplevel::ResizeEdge> for Edges {
     fn from(edge: xdg_toplevel::ResizeEdge) -> Self {
         use xdg_toplevel::ResizeEdge as E;

@@ -253,9 +253,9 @@ pub trait WindowManager: Plugin {
 }
 
 pub trait Decorator: Plugin {
-    fn mode(&mut self, win: &WindowInfo, client_pref: Option<DecoMode>) -> DecoMode;
-    fn layout(&mut self, win: &WindowInfo) -> DecoLayout;   // insets + hit regions
-    fn draw(&mut self, win: &WindowInfo, canvas: &mut Canvas); // primitives, see section 7
+    fn mode(&mut self, cx: &mut Context, win: &WindowInfo, client_pref: Option<DecoMode>) -> DecoMode;
+    fn layout(&mut self, cx: &mut Context, win: &WindowInfo) -> DecoLayout;   // insets + hit regions
+    fn draw(&mut self, cx: &mut Context, win: &WindowInfo, canvas: &mut Canvas); // primitives, see section 7
 }
 
 pub trait InputFilter: Plugin {
@@ -264,7 +264,9 @@ pub trait InputFilter: Plugin {
 }
 ```
 
-`Context` is the plugin's handle to the compositor: `cx.windows()`, `cx.window(id)`, `cx.outputs()`, `cx.focused()`, `cx.cursor_position()`, `cx.run(Command)`, `cx.timer(duration, token)`, `cx.config::<T>()` (the plugin's own config table, deserialized with serde), and `cx.log`. Plugins never hold references into compositor state; they get snapshots (`WindowInfo`) and ids.
+`Context` is the plugin's handle to the compositor: `cx.windows()`, `cx.window(id)`, `cx.outputs()`, `cx.active_output()`, `cx.focused()`, `cx.cursor_position()`, `cx.settings()` (e.g. `nested`, to pick the Mod key), `cx.run(Command)` and `cx.config::<T>()` (the plugin's own `[plugin.<name>]` table, deserialized with serde). Plugins log with `tracing`. Plugins never hold references into compositor state; they get a `World` snapshot (`WindowInfo`, `OutputInfo`) and ids. Every hook, the decorator's included, gets a `Context`, so a decorator can read its config and issue commands like any other plugin. `cx.timer` and `cx.spawn_task` are not in API v0.1 yet.
+
+**As built in M3 (API 0.1).** Plugins are created from a `Registry` the binary fills (`registry.add_wm::<Floating>()`); the core never names a plugin. `KeyEvent` carries the key's unshifted Latin xkb name (`"q"`, `"Return"`) so plugins needn't link xkbcommon; filters see presses only, and the release of a consumed key is swallowed by the core. `PointerEvent` (button presses) carries the window under the pointer, frame included. `WindowManager::place` runs when the window's first buffer arrives, so it knows the app's size; `arrange` runs after windows open or close and when an output changes.
 
 ### Events (observable)
 
@@ -284,6 +286,7 @@ Events are queued as state changes and delivered once per event-loop iteration, 
 ```rust
 pub enum Command {
     Spawn { cmd: Vec<String>, env: Vec<(String, String)> },
+    SpawnTerminal,                           // programs.terminal (M3)
     Quit,
     ReloadConfig,
     Focus(WindowId),
@@ -304,9 +307,11 @@ pub enum Command {
 
 Commands are validated and applied by the core in order. Invalid ones (closed window, unknown output) return an error to the caller instead of panicking.
 
+M3 implements everything above except `SetOutputConfig` (M4), `SetKeymap`, `BindKey` and `Plugin` (later; keybindings live in the `keybinds` plugin's config for now). `SetState` supports maximize; fullscreen and minimize come with M6's taskbar protocols. Commands are logged and skipped when their window is gone.
+
 ### External API (tier 3)
 
-- **IPC socket** at `$XDG_RUNTIME_DIR/proxima-$WAYLAND_DISPLAY.sock`, newline-delimited JSON. Requests: `{"command":{"spawn":{"cmd":["nautilus"]}}}`, `{"query":"windows"}`, `{"subscribe":["window_opened","focus_changed"]}`. A small `proximactl` CLI wraps it. Path is exported as `PROXIMA_SOCKET`.
+- **IPC socket** at `$XDG_RUNTIME_DIR/proxima-$WAYLAND_DISPLAY.sock`, newline-delimited JSON. Requests: `{"command":{"spawn":{"cmd":["nautilus"]}}}`, `{"query":"windows"}`, `{"subscribe":["window_opened","focus_changed"]}`. A small `proximactl` CLI wraps it. Path is exported as `PROXIMA_SOCKET`. Queries: `windows`, `outputs`, `focused`, `plugins`, `version`. Events carry their name in `"type"`. A client whose socket buffer is full is disconnected: the compositor never waits for IPC. For debugging, `{"screenshot":"/abs/path.png"}` (`proximactl screenshot`) renders the next frame offscreen and saves it; it is not a substitute for the screencopy protocol.
 - **D-Bus service** `org.proxima.Compositor` on the session bus (via `zbus`): methods mirror commands, signals mirror events. Lets GNOME-style apps and scripts in any language integrate without a custom client. Post-MVP.
 - **Wayland protocols** for shell clients (section 9), plus a `proxima_shell_v1` protocol for privileged extras we add later.
 
@@ -329,11 +334,13 @@ Proxima draws server-side decorations (SSD) for every client that accepts them, 
 3. **Draw.** `Decorator::draw()` fills a `Canvas` with primitives: filled rect, rounded rect, border, text (font, size, colour), icon (named or RGBA). The core turns them into render elements: solid colours become `SolidColorRenderElement`s; text and icons are rasterized once (`cosmic-text` for shaping + `tiny-skia`) into a cached texture. Redraw happens only when title, focus, size or theme change.
 4. **Input.** Pointer events landing on the frame never reach the client. The core checks regions first; `Move` and `Resize` start the same grabs as Super+drag, `Close` sends `xdg_toplevel.close`.
 
+**As built in M3.** The core draws each frame on the CPU into four strips (top, bottom, left, right) with `tiny-skia` and `cosmic-text`, one `MemoryRenderBuffer` per strip, and redraws only when title, focus, size or maximized state change. The middle is never drawn: the app covers it. System fonts load on the first title drawn (about 0.2 s, once). A frame is drawn only after the app has *acked* a configure with `ServerSide`, so there's never a double title bar. Render order is per window (popups, surfaces, frame), so a lower window's title bar never covers a higher window. Clicks on frame pixels never reach the app. `Minimize` and `Menu` regions are accepted but ignored until a taskbar and a menu exist. `deco-basic` adds a 4 px invisible resize margin around its 1 px border, and drops border and margin when maximized.
+
 **Escape hatch for tier-2 plugins.** A WASM decorator may skip primitives and return a whole RGBA bitmap per edge (drawn with `tiny-skia` inside the sandbox). Slower, but unlimited styling.
 
 **Geometry rules.** The window's *visual* size = content + insets. When a WM sets a window to 800×600, the core subtracts insets before sending `configure`, so the frame plus content fills exactly 800×600. Maximized and fullscreen windows hide the frame on request of the plugin.
 
-**MVP decorator (`deco-basic`).** A 28 px title bar in a theme colour, title text left-aligned, close/maximize/minimize buttons on the right, a 1 px border, focused vs unfocused colours from config.
+**MVP decorator (`deco-basic`).** A 28 px title bar in a theme colour, title text left-aligned, close and maximize buttons on the right (minimize waits for M6), a 1 px border, focused vs unfocused colours from config (`[plugin.deco-basic]`). It honours the app's preferred mode unless `force = true`.
 
 ## 8. Session startup and D-Bus
 
@@ -473,14 +480,18 @@ Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-edi
 
 ### M3 — Plugin API v0 and config
 
-Exit: the window manager, decorations and keybindings are built-in plugins selected in `config.toml`; swapping `wm = "floating"` for a toy `wm = "cascade"` changes placement without touching core code.
+Exit: the window manager, decorations and keybindings are built-in plugins selected in `config.toml`; swapping `wm = "floating"` for a toy `wm = "cascade"` changes placement without touching core code. ✓ (verified nested: saving the config switched placement live, and `decorator = "none"` handed title bars back to the apps)
 
-- [ ] `proxima-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context`
-- [ ] `PluginHost`: role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin
-- [ ] Move existing logic into plugins: `wm-floating`, `keybinds`, `deco-basic`
-- [ ] xdg-decoration negotiation; decoration rendering and hit regions (section 7)
-- [ ] Config loading (serde) with live reload on file change (`notify` crate)
-- [ ] IPC socket + `proximactl` (spawn, list windows, focus, close, subscribe)
+- [x] `proxima-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context` (API 0.1; see "As built in M3" in section 6)
+- [x] `PluginHost` (`proxima-plugin-host`): role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin. A missing WM falls back to top-left placement; a missing decorator means every app draws its own
+- [x] Move existing logic into plugins: `wm-floating` (`floating`, plus the toy `cascade`), `keybinds` (bindings from `[plugin.keybinds.bind]`, and Mod+drag), `deco-basic`
+- [x] xdg-decoration negotiation; decoration rendering and hit regions (section 7)
+- [x] Config loading (serde) with live reload on file change (`notify` crate). Plugins restart with the new config; keyboard layout and repeat apply live; a broken file is reported and ignored. `[plugins]` picks plugins, `[plugin.<name>]` is each plugin's own table. Mod+Shift+R and `proximactl reload` reload by hand
+- [x] IPC socket + `proximactl` (spawn, list windows, focus, close, kill, maximize, subscribe, plus `screenshot` for debugging)
+
+**Fixed along the way.** Windows are now mapped when their first buffer arrives (not when the toplevel is created), so the WM knows their size when placing them. A killed client's windows are cleaned up at once: wayland-server only runs a dead client's destructors during a dispatch, so the core dispatches that client itself after `Kill`. On NVIDIA, reading pixels back from the winit window's EGL surface broke the surface, so screenshots render offscreen.
+
+**Not verified by script** (needs a human at the nested window): clicking the title bar, buttons and resize edges, Mod+drag, and typing the keybindings. Hit regions and bindings are covered by unit tests.
 
 ### M4 — Real hardware
 
@@ -531,14 +542,17 @@ proxima/
 │   │   ├── src/handlers/      # one file per protocol: compositor.rs, xdg_shell.rs, ...
 │   │   ├── src/input.rs       # process_input_event, keybindings, Mod key
 │   │   ├── src/grabs/         # MoveSurfaceGrab, ResizeSurfaceGrab
-│   │   ├── src/commands.rs    # apply Commands, focus, spawn
+│   │   ├── src/commands.rs    # apply Commands, focus, spawn, interactive move/resize
+│   │   ├── src/plugins.rs     # snapshots for plugins, placement, maximize, config reload
+│   │   ├── src/decorations.rs # SSD frames: rasterize the decorator's primitives
+│   │   ├── src/ipc.rs         # IPC socket server
 │   │   ├── src/cursor.rs      # xcursor theme image
 │   │   ├── src/render.rs      # render_elements!, per-output render
 │   │   ├── src/session.rs     # env export, D-Bus/systemd via zbus, autostart
 │   │   └── src/xwayland.rs    # (M5)
 │   ├── proxima-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
 │   ├── proxima-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
-│   ├── proxima-ipc/           # socket server, JSON schema, shared with proximactl
+│   ├── proxima-ipc/           # JSON schema shared by the core's socket server and proximactl
 │   └── proxima-config/        # serde config types, file watching
 ├── plugins/
 │   ├── wm-floating/
@@ -556,7 +570,7 @@ proxima/
 └── docs/
 ```
 
-**Key dependencies:** `smithay` (git), `calloop`, `zbus`, `serde` + `toml`, `notify`, `tracing`, `anyhow`/`thiserror`, `xkbcommon`, `cosmic-text` + `tiny-skia` (decoration text), later `wasmtime`.
+**Key dependencies:** `smithay` (git), `calloop`, `zbus`, `serde` + `toml`, `notify`, `tracing`, `anyhow`/`thiserror`, `xkbcommon`, `cosmic-text` + `tiny-skia` (decoration text), `serde_json` (IPC), `png` (debug screenshots), later `wasmtime`.
 
 ## 12. Decisions
 

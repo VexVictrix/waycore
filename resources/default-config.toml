@@ -30,3 +30,35 @@ repeat_rate = 25
 # Middle-click paste (select text to copy, middle-click to paste).
 # Off by default: apps aren't offered the protocol unless this is true.
 primary_selection = false
+
+[plugins]
+# Which plugin fills each role. Changes apply live when you save the file
+# (the plugins are restarted).
+wm = "floating"            # or the toy "cascade"
+decorator = "deco-basic"   # or "none": every app draws its own title bar
+input_filters = ["keybinds"]
+observers = []
+
+# Each plugin reads its own [plugin.<name>] table. Examples (commented out,
+# so the defaults above stay the defaults):
+#
+# [plugin.keybinds]
+# mouse = true                  # Mod+left-drag moves, Mod+right-drag resizes
+#
+# [plugin.keybinds.bind]        # merged over the defaults
+# "Mod+Return" = "terminal"     # actions: terminal, close, kill, quit,
+# "Mod+Q" = "close"             #   maximize, reload-config, none
+# "Mod+Shift+E" = "quit"
+# "Mod+M" = "maximize"
+# "Mod+Shift+R" = "reload-config"
+# "Mod+D" = { spawn = ["fuzzel"] }
+#
+# [plugin.deco-basic]
+# title_height = 28
+# font_size = 13.0
+# active_title = "#3b2a5cff"
+# inactive_title = "#2a2236ff"
+# active_text = "#ffffffff"
+# inactive_text = "#a89cb8ff"
+# border = "#120c1cff"
+# force = false                 # true: ask every app for server-side decorations

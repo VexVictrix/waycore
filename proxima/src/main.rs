@@ -5,13 +5,26 @@
 use proxima_config::Config;
 use proxima_core::smithay::reexports::{calloop::EventLoop, wayland_server::Display};
 use proxima_core::{Proxima, backend};
+use proxima_plugin_host::Registry;
 use tracing_subscriber::EnvFilter;
+
+/// Every built-in plugin. The core never names a plugin; `config.toml`
+/// picks from this list by name.
+fn registry() -> Registry {
+    let mut registry = Registry::default();
+    registry.add_wm::<proxima_wm_floating::Floating>();
+    registry.add_wm::<proxima_wm_floating::Cascade>();
+    registry.add_decorator::<proxima_deco_basic::DecoBasic>();
+    registry.add_input_filter::<proxima_keybinds::Keybinds>();
+    registry
+}
 
 fn main() -> anyhow::Result<()> {
     init_logging();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Proxima");
 
-    let config = Config::load(parse_args()?.config.as_deref());
+    let config_path = Config::resolve_path(parse_args()?.config.as_deref());
+    let config = Config::load(config_path.as_deref());
     proxima_core::session::SessionEnv::check_dbus();
 
     // The event loop sleeps until something is ready (a client message, an
@@ -26,8 +39,13 @@ fn main() -> anyhow::Result<()> {
         display,
         backend::Backend::Winit(winit_data),
         config,
+        config_path,
+        registry(),
     )?;
     backend::winit::register(&mut event_loop, winit_loop)?;
+    // After the outputs exist: plugins get them in their first snapshot.
+    state.start_plugins();
+    state.watch_config();
 
     let socket = state.socket_name.to_string_lossy().into_owned();
     tracing::info!("listening on {socket}; try: WAYLAND_DISPLAY={socket} foot");

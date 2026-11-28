@@ -75,6 +75,13 @@ impl SessionEnv {
         }
     }
 
+    /// Adds (or replaces) a variable, e.g. `PROXIMA_SOCKET`. Call before
+    /// [`SessionEnv::export`].
+    pub fn add(&mut self, name: &str, value: &str) {
+        self.vars.retain(|(k, _)| k != name);
+        self.vars.push((name.into(), value.into()));
+    }
+
     /// The variables to give every child process.
     pub fn vars(&self) -> &[(String, String)] {
         &self.vars

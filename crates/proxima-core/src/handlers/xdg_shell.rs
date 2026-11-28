@@ -21,13 +21,16 @@ use smithay::{
             protocol::{wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{Point, Rectangle, Serial},
+    utils::{Rectangle, Serial},
     wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
 };
+
+use proxima_plugin_api::{Event, WindowRequest};
 
 use crate::{
     Proxima,
     grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    state::{WindowMeta, window_id},
 };
 
 impl XdgShellHandler for Proxima {
@@ -35,44 +38,56 @@ impl XdgShellHandler for Proxima {
         &mut self.xdg_shell_state
     }
 
+    /// A new window. It isn't shown yet: it first has to commit a buffer,
+    /// and then the WM plugin places it (see `Proxima::map_new_window`).
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
         let id = self.next_window_id();
         window.user_data().insert_if_missing(|| id);
+        self.windows.insert(id, WindowMeta::default());
+        self.unmapped.push(window);
         tracing::debug!(%id, "new window");
-
-        // Placement is policy: the `wm-floating` plugin takes this over in M3.
-        // For now, cascade new windows from the top-left of the first output.
-        let origin = self
-            .space
-            .outputs()
-            .next()
-            .and_then(|o| self.space.output_geometry(o))
-            .map(|g| g.loc)
-            .unwrap_or_default();
-        let step = 32 * (self.space.elements().len() as i32 % 10);
-        self.space.map_element(
-            window.clone(),
-            origin + Point::from((40 + step, 40 + step)),
-            false,
-        );
-
-        // New windows get keyboard focus, so a freshly opened terminal takes typing.
-        self.focus_window(Some(&window));
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
+        let Some(id) = window_id(&window) else { return };
         let was_focused = self.focused_window().as_ref() == Some(&window);
+        self.unmapped.retain(|w| w != &window);
         self.space.unmap_elem(&window);
+        if self.windows.remove(&id).is_some_and(|m| m.mapped) {
+            tracing::info!(%id, "window closed");
+            self.plugins.queue_event(Event::WindowClosed { id });
+        }
         if was_focused {
             // Hand focus to the window that is now on top.
             let top = self.space.elements().next_back().cloned();
             self.focus_window(top.as_ref());
         }
+        self.rearrange();
         self.queue_redraw();
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            self.check_window_ids(&window);
+        }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            self.check_window_ids(&window);
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.maximize_request_impl(&surface, true);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.maximize_request_impl(&surface, false);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -103,6 +118,10 @@ impl XdgShellHandler for Proxima {
         let Some(window) = self.window_for_surface(wl_surface) else {
             return;
         };
+        let Some(id) = window_id(&window) else { return };
+        if !self.allow_request(WindowRequest::Move(id)) {
+            return;
+        }
         let Some(initial_window_location) = self.space.element_location(&window) else {
             return;
         };
@@ -134,6 +153,10 @@ impl XdgShellHandler for Proxima {
         let Some(window) = self.window_for_surface(wl_surface) else {
             return;
         };
+        let Some(id) = window_id(&window) else { return };
+        if !self.allow_request(WindowRequest::Resize(id)) {
+            return;
+        }
         let Some(location) = self.space.element_location(&window) else {
             return;
         };
@@ -212,6 +235,35 @@ fn check_grab(
 }
 
 impl Proxima {
+    /// A client asked to be (un)maximized, e.g. by double-clicking its own
+    /// title bar. The WM may refuse; the client always gets a configure back,
+    /// as xdg-shell requires.
+    fn maximize_request_impl(&mut self, surface: &ToplevelSurface, maximize: bool) {
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
+            return;
+        };
+        let Some(id) = window_id(&window) else { return };
+        if !self.windows.get(&id).is_some_and(|m| m.mapped) {
+            // Not on screen yet: remember it for when it is.
+            self.with_meta(&window, |m| m.maximize_on_map = maximize);
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
+        let req = if maximize {
+            WindowRequest::Maximize(id)
+        } else {
+            WindowRequest::Unmaximize(id)
+        };
+        if self.allow_request(req) {
+            self.set_maximized(&window, maximize);
+        }
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
     /// Keeps a popup inside the output it would appear on (flip or slide it).
     ///
     /// Positioner geometry is relative to the parent window, so the output

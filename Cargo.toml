@@ -39,6 +39,11 @@ publish = false
 proxima-core = { path = "crates/proxima-core" }
 proxima-config = { path = "crates/proxima-config" }
 proxima-plugin-api = { path = "crates/proxima-plugin-api" }
+proxima-plugin-host = { path = "crates/proxima-plugin-host" }
+proxima-ipc = { path = "crates/proxima-ipc" }
+proxima-wm-floating = { path = "plugins/wm-floating" }
+proxima-deco-basic = { path = "plugins/deco-basic" }
+proxima-keybinds = { path = "plugins/keybinds" }
 
 # Smithay is pinned to a git revision of master (DESIGN.md, decision 1).
 # Bump it deliberately, in its own commit.
@@ -54,3 +59,11 @@ xcursor = "0.3"
 zbus = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde_json = "1"
+# File watching for live config reload.
+notify = "8"
+# Decoration drawing: shapes (tiny-skia) and text shaping/rasterizing (cosmic-text).
+tiny-skia = "0.11"
+cosmic-text = "0.19"
+# PNG encoding for `proximactl screenshot` (debugging).
+png = "0.17"

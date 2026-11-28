@@ -2,7 +2,8 @@
 //!
 //! Owns all compositor state ([`Proxima`]), speaks the Wayland protocol
 //! through Smithay, routes input and renders. It never decides policy (where a
-//! window goes, what a key does); from M3 it asks the plugin host for that.
+//! window goes, what a key does, what a title bar looks like); it asks the
+//! plugins for that (see [`plugins`]).
 //!
 //! Layout follows DESIGN.md section 11:
 //! - [`backend`]: talks to the display and input hardware (winit for now).
@@ -10,6 +11,9 @@
 //! - [`input`]: turns backend input events into client events, grabs and commands.
 //! - [`grabs`]: moving and resizing windows with the pointer.
 //! - [`commands`]: applies [`Command`](proxima_plugin_api::Command)s; focus.
+//! - [`plugins`]: snapshots for plugins, asking them, (re)loading them.
+//! - [`decorations`]: server-side frames from the decorator plugin.
+//! - [`ipc`]: the IPC socket for `proximactl` and scripts.
 //! - [`render`]: render elements and frame callbacks.
 //! - [`cursor`]: the xcursor theme image.
 //! - [`session`]: environment for apps, exported to D-Bus and systemd.
@@ -18,9 +22,12 @@
 pub mod backend;
 pub mod commands;
 pub mod cursor;
+pub mod decorations;
 pub mod grabs;
 pub mod handlers;
 pub mod input;
+pub mod ipc;
+pub mod plugins;
 pub mod render;
 pub mod session;
 pub mod state;

@@ -16,6 +16,7 @@
 mod buffers;
 mod compositor;
 mod data_device;
+mod decoration;
 mod xdg_activation;
 mod xdg_shell;
 
@@ -51,8 +52,19 @@ impl SeatHandler for Proxima {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        // M3 emits `Event::FocusChanged` here.
         tracing::debug!(?focused, "keyboard focus changed");
+        // Popups also take keyboard focus; only toplevels count for plugins.
+        let new = focused
+            .and_then(|s| self.window_for_surface(s))
+            .as_ref()
+            .and_then(crate::state::window_id);
+        if focused.is_none() || new.is_some() {
+            let old = std::mem::replace(&mut self.last_focus, new);
+            if old != new {
+                self.plugins
+                    .queue_event(proxima_plugin_api::Event::FocusChanged { old, new });
+            }
+        }
         // Only the focused client may read the clipboard.
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());

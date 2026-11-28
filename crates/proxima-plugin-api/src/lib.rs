@@ -1,22 +1,52 @@
 //! Public plugin API for Proxima.
 //!
-//! This crate is what plugins compile against: the `Plugin`, `WindowManager`,
-//! `Decorator` and `InputFilter` traits, the `Event` and `Command` enums, and
-//! snapshot types such as `WindowInfo`. See DESIGN.md sections 5 and 6.
+//! This crate is what plugins compile against: the [`Plugin`] trait and the
+//! role traits ([`WindowManager`], [`Decorator`], [`InputFilter`]), the
+//! [`Event`] and [`Command`] enums, the [`Context`] handle, and plain-data
+//! snapshots such as [`WindowInfo`]. See DESIGN.md sections 5 to 7.
 //!
-//! Rule: this crate must never depend on `smithay`. Plugins see `WindowId`s
-//! and plain-data snapshots only, so Smithay upgrades never break them.
+//! Rule: this crate must never depend on `smithay`. Plugins see ids and
+//! plain-data snapshots only, so Smithay upgrades never break them.
 //!
-//! M1 starts it with [`WindowId`] and a first [`Command`] set, because even the
-//! hard-coded M1 keybindings go through `Command`. The traits arrive in M3.
+//! The API has four verbs:
+//! - **observe**: [`Plugin::on_event`] receives [`Event`]s after a change is complete;
+//! - **answer**: role hooks such as [`WindowManager::place`] return a decision;
+//! - **issue**: [`Context::run`] queues a [`Command`];
+//! - **query**: [`Context::windows`], [`Context::focused`], ... read a snapshot.
+
+mod command;
+mod context;
+mod deco;
+mod event;
+mod geometry;
+mod input;
+mod plugin;
+
+pub use command::{Command, WindowStateChange};
+pub use context::{Context, PluginConfig, Settings, World};
+pub use deco::{Canvas, Color, DecoAction, DecoLayout, DecoMode, DecoRegion, Insets, Primitive};
+pub use event::Event;
+pub use geometry::{Edges, Point, Rect, Size};
+pub use input::{Flow, KeyEvent, Modifiers, PointerEvent};
+pub use plugin::{
+    Decorator, InputFilter, Placement, Plugin, PluginError, PluginInfo, RequestReply, WindowManager,
+    WindowRequest,
+};
 
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The plugin API version. The host refuses plugins built for another major
+/// version (DESIGN.md section 6, "Versioning").
+pub const API_VERSION: (u32, u32) = (0, 1);
 
 /// A stable handle to one window.
 ///
 /// Ids are never reused within a session, so a stale id simply stops
 /// matching any window instead of pointing at the wrong one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WindowId(pub u64);
 
 impl fmt::Display for WindowId {
@@ -25,25 +55,35 @@ impl fmt::Display for WindowId {
     }
 }
 
-/// Something the compositor should do.
-///
-/// Keybindings, IPC, D-Bus and plugins all go through this one enum, so a
-/// feature added here is reachable from every entry point. Commands are queued
-/// and applied by the core in order, once per event-loop iteration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Command {
-    /// Start a program. `cmd[0]` is the program, the rest its arguments
-    /// (no shell). `env` is added to Proxima's own environment.
-    Spawn {
-        cmd: Vec<String>,
-        env: Vec<(String, String)>,
-    },
-    /// Stop the compositor.
-    Quit,
-    /// Politely ask a window to close (like clicking its close button).
-    /// The app may ask to save first, or ignore it.
-    Close(WindowId),
-    /// Give a window keyboard focus and raise it to the top.
-    Focus(WindowId),
+/// A stable handle to one output (monitor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OutputId(pub u64);
+
+/// A snapshot of one window, as plugins and IPC clients see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    /// The app's id, usually its desktop file name (`org.gnome.Nautilus`).
+    pub app_id: String,
+    pub title: String,
+    /// The client's own content, in global coordinates.
+    pub rect: Rect,
+    /// What you see: the content plus server-side decorations. Equal to
+    /// `rect` for windows that draw their own decorations.
+    pub frame: Rect,
+    pub focused: bool,
+    pub maximized: bool,
+    /// Who draws this window's title bar right now.
+    pub decorations: DecoMode,
+}
+
+/// A snapshot of one output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputInfo {
+    pub id: OutputId,
+    /// Connector name, e.g. `DP-1`, or `winit` when nested.
+    pub name: String,
+    /// Where the output sits in the global coordinate plane, in logical pixels.
+    pub rect: Rect,
 }

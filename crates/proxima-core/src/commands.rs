@@ -1,15 +1,24 @@
 //! Applying [`Command`]s, and the focus logic commands share with input.
 //!
-//! Commands are queued (`Proxima::commands`) by keybindings now, and by IPC
-//! and plugins later. They are applied in order once per event-loop
-//! iteration, never in the middle of handling another event.
+//! Commands are queued (`Proxima::commands`) by plugins (keybindings
+//! included) and IPC clients. They are applied in order once per event-loop
+//! iteration, never in the middle of handling another event. A command for a
+//! window that's gone is logged and skipped.
 
 use std::{os::unix::process::CommandExt as _, process::Stdio};
 
-use proxima_plugin_api::Command;
-use smithay::{desktop::Window, utils::SERIAL_COUNTER};
+use proxima_plugin_api::{Command, Edges, WindowStateChange};
+use smithay::{
+    desktop::Window,
+    input::pointer::{Focus, GrabStartData},
+    reexports::wayland_server::{Resource, backend::DisconnectReason},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+};
 
-use crate::Proxima;
+use crate::{
+    Proxima,
+    grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+};
 
 impl Proxima {
     /// Queues the `programs.autostart` commands from the config.
@@ -27,22 +36,135 @@ impl Proxima {
     }
 
     fn apply_command(&mut self, command: Command) {
+        // Commands that name a window: find it first, or skip with a warning.
+        let window = |state: &Self, id| {
+            let window = state.window_by_id(id);
+            if window.is_none() {
+                tracing::warn!(%id, ?command, "no such window; command skipped");
+            }
+            window
+        };
         match command {
-            Command::Spawn { cmd, env } => spawn(&cmd, &env, self.session_env.vars()),
+            Command::Spawn { ref cmd, ref env } => spawn(cmd, env, self.session_env.vars()),
+            Command::SpawnTerminal => spawn(&self.config.programs.terminal, &[], self.session_env.vars()),
             Command::Quit => self.quit(),
-            Command::Close(id) => match self.window_by_id(id).as_ref().and_then(Window::toplevel) {
+            Command::ReloadConfig => self.reload_config(),
+            Command::Focus(id) => {
+                if let Some(w) = window(self, id) {
+                    self.focus_window(Some(&w));
+                }
+            }
+            Command::Close(id) => {
                 // Asks politely; the client decides when (and whether) to close.
-                Some(toplevel) => toplevel.send_close(),
-                None => tracing::warn!(%id, "Close: no such window"),
+                if let Some(toplevel) = window(self, id).as_ref().and_then(Window::toplevel) {
+                    toplevel.send_close();
+                }
+            }
+            Command::Kill(id) => {
+                let client = window(self, id)
+                    .as_ref()
+                    .and_then(Window::toplevel)
+                    .and_then(|t| t.wl_surface().client());
+                if let Some(client) = client {
+                    tracing::info!(%id, "killing the window's client");
+                    self.display_handle
+                        .backend_handle()
+                        .kill_client(client.id(), DisconnectReason::ConnectionClosed);
+                    self.killed_clients.push(client.id());
+                }
+            }
+            Command::SetGeometry(id, frame) => {
+                if let Some(w) = window(self, id) {
+                    self.set_frame(&w, frame);
+                }
+            }
+            Command::Move(id, to) => {
+                if let Some(w) = window(self, id) {
+                    let insets = self.insets(&w);
+                    self.space
+                        .map_element(w, (to.x + insets.left, to.y + insets.top), false);
+                    self.queue_redraw();
+                }
+            }
+            Command::Raise(id) => {
+                if let Some(w) = window(self, id) {
+                    self.space.raise_element(&w, false);
+                    self.queue_redraw();
+                }
+            }
+            Command::SetState(id, change) => {
+                if let Some(w) = window(self, id) {
+                    let maximized = self.windows.get(&id).is_some_and(|m| m.maximized);
+                    let want = match change {
+                        WindowStateChange::Maximize => true,
+                        WindowStateChange::Unmaximize => false,
+                        WindowStateChange::ToggleMaximize => !maximized,
+                        other => {
+                            tracing::warn!(?other, "window state change not supported yet");
+                            return;
+                        }
+                    };
+                    self.set_maximized(&w, want);
+                }
+            }
+            Command::BeginInteractiveMove(id) => match (window(self, id), self.pointer_press) {
+                (Some(w), Some((button, location))) => self.start_move(&w, button, location),
+                (Some(_), None) => tracing::debug!(%id, "interactive move needs a held pointer button"),
+                _ => {}
             },
-            Command::Focus(id) => match self.window_by_id(id) {
-                Some(window) => self.focus_window(Some(&window)),
-                None => tracing::warn!(%id, "Focus: no such window"),
+            Command::BeginInteractiveResize(id, edges) => match (window(self, id), self.pointer_press) {
+                (Some(w), Some((button, location))) => self.start_resize(&w, edges, button, location),
+                (Some(_), None) => tracing::debug!(%id, "interactive resize needs a held pointer button"),
+                _ => {}
             },
             // `Command` is `#[non_exhaustive]`: new variants may exist that this
             // version of the core doesn't handle yet.
             other => tracing::warn!(?other, "command not supported yet"),
         }
+    }
+
+    /// Starts dragging `window` with the held `button`.
+    pub fn start_move(&mut self, window: &Window, button: u32, location: Point<f64, Logical>) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(initial_window_location) = self.space.element_location(window) else {
+            return;
+        };
+        let grab = MoveSurfaceGrab {
+            start_data: GrabStartData {
+                focus: None,
+                button,
+                location,
+            },
+            window: window.clone(),
+            initial_window_location,
+        };
+        pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
+    }
+
+    /// Starts resizing `window` from `edges` with the held `button`.
+    pub fn start_resize(
+        &mut self,
+        window: &Window,
+        edges: Edges,
+        button: u32,
+        location: Point<f64, Logical>,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(loc) = self.space.element_location(window) else {
+            return;
+        };
+        let start_data = GrabStartData {
+            focus: None,
+            button,
+            location,
+        };
+        let rect = Rectangle::new(loc, window.geometry().size);
+        let grab = ResizeSurfaceGrab::start(start_data, window.clone(), edges.into(), rect);
+        pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
     }
 
     /// Gives keyboard focus to `window` and raises it, or unfocuses everything.

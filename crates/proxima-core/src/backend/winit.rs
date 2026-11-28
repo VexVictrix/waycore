@@ -33,7 +33,7 @@ use smithay::{
 use crate::{
     Proxima,
     backend::Backend,
-    render::{CLEAR_COLOR, cursor_elements},
+    render::{CLEAR_COLOR, cursor_elements, save_screenshot, space_elements},
 };
 
 /// Refresh rate we report for the window, in millihertz (60 Hz).
@@ -104,6 +104,8 @@ pub fn register(
                 };
                 data.output.change_current_state(Some(mode), None, None, None);
                 data.output.set_preferred(mode);
+                // The usable area changed: let the window manager react.
+                state.rearrange();
                 state.queue_redraw();
             }
             WinitEvent::Redraw => render(state),
@@ -133,10 +135,13 @@ fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
     let Proxima {
         backend,
         space,
+        windows,
         seat,
         cursor,
         cursor_status,
         start_time,
+        screenshot_requests,
+        ipc,
         ..
     } = state;
     let Backend::Winit(data) = backend;
@@ -157,9 +162,11 @@ fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
     let scale = Scale::from(data.output.current_scale().fractional_scale());
     let pointer_location = seat.get_pointer().map(|p| p.current_location());
 
-    let damage = {
-        let (renderer, mut framebuffer) = data.backend.bind().context("failed to bind the window buffer")?;
-        let cursor = cursor_elements(
+    // Front to back: the cursor first, then the windows. Building the list
+    // needs the renderer (to import textures) but not the window surface.
+    let elements = {
+        let renderer = data.backend.renderer();
+        let mut elements = cursor_elements(
             renderer,
             cursor_status,
             cursor,
@@ -167,18 +174,32 @@ fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
             start_time.elapsed(),
             scale,
         );
-        let result = smithay::desktop::space::render_output(
-            &data.output,
-            renderer,
-            &mut framebuffer,
-            1.0,
-            age,
-            [&*space],
-            &cursor,
-            &mut data.damage_tracker,
-            CLEAR_COLOR,
-        )
-        .context("failed to render the output")?;
+        elements.extend(space_elements(renderer, space, windows, &data.output, scale));
+        elements
+    };
+
+    // `proximactl screenshot`: drawn offscreen, never read back from the
+    // window surface (on NVIDIA that breaks the surface).
+    let size = data.backend.window_size();
+    for (client, path) in screenshot_requests.drain(..) {
+        let reply = match save_screenshot(data.backend.renderer(), &elements, size, scale, &path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "screenshot saved");
+                proxima_ipc::Reply::Ok
+            }
+            Err(err) => proxima_ipc::Reply::Error(format!("screenshot failed: {err:#}")),
+        };
+        if let Some(ipc) = ipc.as_mut() {
+            ipc.reply(client, &reply);
+        }
+    }
+
+    let damage = {
+        let (renderer, mut framebuffer) = data.backend.bind().context("failed to bind the window buffer")?;
+        let result = data
+            .damage_tracker
+            .render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR)
+            .context("failed to render the output")?;
         result.damage.cloned()
     };
 

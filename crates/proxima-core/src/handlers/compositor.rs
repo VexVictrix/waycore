@@ -5,7 +5,7 @@
 //! screen starts here.
 
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     desktop::PopupKind,
     reexports::wayland_server::{
         Client,
@@ -83,8 +83,21 @@ impl Proxima {
             });
             let id = window_id(&window);
             tracing::info!(?id, ?app_id, ?title, "window opened");
-            // No size: let the client pick its own. The WM plugin decides this from M3.
+            // No size: let the client pick its own. The WM places the window
+            // once it has a buffer (and so a size), and may resize it then.
             toplevel.send_configure();
+        }
+
+        // The first commit with a buffer: the window can appear.
+        if let Some(window) = self
+            .unmapped
+            .iter()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned()
+            && window.toplevel().is_some_and(|t| t.is_initial_configure_sent())
+            && with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false)
+        {
+            self.map_new_window(window);
         }
 
         self.popups.commit(surface);

@@ -34,4 +34,5 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 - Develop with the nested winit backend until M4. To test D-Bus-started apps (gnome-terminal, Nautilus) nested, run `dbus-run-session cargo run`: Proxima never exports its environment to the host desktop's bus or systemd.
 - Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before committing. (`--workspace` includes `proximactl`, which is left out of `default-members` so a bare `cargo run` starts the compositor.)
 - Use `tracing` for logs, not `println!`.
+- To see what a nested Proxima shows, use `proximactl screenshot /path.png` (GNOME blocks outside screenshots). `proximactl windows` lists windows; it finds the socket through `PROXIMA_SOCKET` or `WAYLAND_DISPLAY`. Stop a test instance with `proximactl quit`.
 - Use smallvil and anvil, in the Smithay repo, as reference code.

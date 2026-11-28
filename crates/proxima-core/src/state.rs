@@ -1,10 +1,19 @@
 //! The [`Proxima`] state struct and the Wayland listening socket.
 
-use std::{collections::VecDeque, ffi::OsString, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::Context as _;
-use proxima_config::Config;
-use proxima_plugin_api::{Command, WindowId};
+use proxima_config::{Config, ConfigWatcher};
+use proxima_plugin_api::{Command, DecoAction, DecoMode, Insets, Rect, WindowId};
+use proxima_plugin_host::{PluginHost, Registry};
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorImageStatus},
@@ -22,7 +31,7 @@ use smithay::{
         dmabuf::DmabufState,
         output::OutputManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
-        shell::xdg::XdgShellState,
+        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
@@ -30,7 +39,56 @@ use smithay::{
     },
 };
 
-use crate::{backend::Backend, cursor::Cursor, session::SessionEnv};
+use crate::{
+    backend::Backend, cursor::Cursor, decorations::DecoRasterizer, decorations::Decoration, ipc::IpcServer,
+    session::SessionEnv,
+};
+
+/// What the core remembers about each window, beyond Smithay's `Window`.
+#[derive(Default)]
+pub struct WindowMeta {
+    /// On screen (first buffer committed and placed by the WM).
+    pub mapped: bool,
+    /// The client created an xdg-decoration object, i.e. it can do SSD.
+    pub has_deco_object: bool,
+    /// The mode the client asked for, if any.
+    pub client_deco_pref: Option<DecoMode>,
+    /// The drawn frame, while the window uses server-side decorations.
+    pub decoration: Option<Decoration>,
+    pub maximized: bool,
+    /// Asked to be maximized before it was mapped.
+    pub maximize_on_map: bool,
+    /// The frame before maximizing, to restore it.
+    pub restore: Option<Rect>,
+    /// Last values reported to plugins, to detect changes.
+    pub app_id: String,
+    pub title: String,
+}
+
+/// What is under a point on screen.
+pub enum Under {
+    /// A client surface; `origin` is that surface's position in global
+    /// coordinates (so `point - origin` is surface-local).
+    Surface {
+        window: Window,
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+    },
+    /// A server-side decoration. `action` is `None` on frame pixels without
+    /// a region: they still block the click from reaching windows below.
+    Decoration {
+        window: Window,
+        action: Option<DecoAction>,
+    },
+}
+
+impl Under {
+    pub fn window(&self) -> &Window {
+        match self {
+            Self::Surface { window, .. } | Self::Decoration { window, .. } => window,
+        }
+    }
+}
 
 /// All compositor state, in one struct.
 ///
@@ -45,6 +103,13 @@ pub struct Proxima {
     pub socket_name: OsString,
     /// Handle to the Wayland display: used to create globals and add clients.
     pub display_handle: DisplayHandle,
+    /// The display itself, shared with its event source. Used directly only
+    /// to clean up clients we killed (see [`Proxima::killed_clients`]).
+    pub display: Rc<RefCell<Display<Proxima>>>,
+    /// Clients disconnected by `Command::Kill`. Their windows are destroyed
+    /// only when the display next processes them, which otherwise waits
+    /// until some client sends something; we do it at the end of the iteration.
+    pub killed_clients: Vec<ClientId>,
     /// Handle to the event loop: used to register new event sources later.
     pub loop_handle: LoopHandle<'static, Proxima>,
     /// Stops the event loop (used by `Command::Quit`).
@@ -76,6 +141,8 @@ pub struct Proxima {
     pub viewporter_state: ViewporterState,
     /// `xdg_activation_v1`: one app handing focus to another window.
     pub xdg_activation_state: XdgActivationState,
+    /// `zxdg_decoration_manager_v1`: agreeing who draws the title bar.
+    pub xdg_decoration_state: XdgDecorationState,
 
     // Desktop model
     /// The seat: one keyboard focus and one pointer, shared by all input devices.
@@ -83,6 +150,11 @@ pub struct Proxima {
     /// All mapped windows, placed in one global coordinate plane, plus the
     /// outputs (monitors) that show parts of that plane.
     pub space: Space<Window>,
+    /// Windows that exist but aren't on screen yet (no buffer committed).
+    /// They join `space` when the WM plugin has placed them.
+    pub unmapped: Vec<Window>,
+    /// Per-window data, by id.
+    pub windows: HashMap<WindowId, WindowMeta>,
     /// Tracks popups (menus, tooltips) and which window they belong to.
     pub popups: PopupManager,
     /// What the client wants the pointer to look like (see `SeatHandler::cursor_image`).
@@ -92,6 +164,31 @@ pub struct Proxima {
 
     // Proxima-specific
     pub backend: Backend,
+    /// The plugins chosen in config (window manager, decorator, keybinds...).
+    pub plugins: PluginHost,
+    /// Every plugin Proxima knows, to (re)load the chosen ones.
+    pub registry: Registry,
+    /// The config file, for reloading. `None` without XDG_CONFIG_HOME/HOME.
+    pub config_path: Option<PathBuf>,
+    /// Watches `config_path` for live reload.
+    pub config_watcher: Option<ConfigWatcher>,
+    /// A reload is scheduled (debounces the several events one save causes).
+    pub reload_pending: bool,
+    /// Turns decoration primitives into pixels.
+    pub deco_rasterizer: DecoRasterizer,
+    /// The IPC socket, if it could be created.
+    pub ipc: Option<IpcServer>,
+    /// The focused window as last reported to plugins.
+    pub last_focus: Option<WindowId>,
+    /// The pointer button held right now and where it went down. Interactive
+    /// move/resize commands start grabs from it.
+    pub pointer_press: Option<(u32, Point<f64, Logical>)>,
+    /// `proximactl screenshot` requests waiting for the next frame: IPC
+    /// client id and the PNG path.
+    pub screenshot_requests: Vec<(u64, PathBuf)>,
+    /// Buttons whose press we swallowed (a decoration click, an input filter);
+    /// their release is swallowed too.
+    pub suppressed_buttons: Vec<u32>,
     /// Environment for spawned programs, and its export to D-Bus/systemd.
     pub session_env: SessionEnv,
     /// Commands waiting to be applied. Drained once per event-loop iteration.
@@ -113,6 +210,8 @@ impl Proxima {
         display: Display<Self>,
         backend: Backend,
         config: Config,
+        config_path: Option<PathBuf>,
+        registry: Registry,
     ) -> anyhow::Result<Self> {
         let dh = display.handle();
         let loop_handle = event_loop.handle();
@@ -132,6 +231,7 @@ impl Proxima {
             .then(|| PrimarySelectionState::new::<Self>(&dh));
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -154,13 +254,20 @@ impl Proxima {
         }
         seat.add_pointer();
 
-        let socket_name = init_wayland_listener(display, &loop_handle)?;
-        let session_env = SessionEnv::new(&socket_name);
+        let display = Rc::new(RefCell::new(display));
+        let socket_name = init_wayland_listener(display.clone(), &loop_handle)?;
+        let mut session_env = SessionEnv::new(&socket_name);
+        let ipc = IpcServer::start(&loop_handle, &socket_name.to_string_lossy());
+        if let Some(ipc) = &ipc {
+            session_env.add(proxima_ipc::SOCKET_ENV, &ipc.path().to_string_lossy());
+        }
 
         let mut state = Self {
             start_time: Instant::now(),
             socket_name,
             display_handle: dh,
+            display,
+            killed_clients: Vec::new(),
             loop_handle,
             loop_signal: event_loop.get_signal(),
             config,
@@ -174,12 +281,26 @@ impl Proxima {
             dmabuf_state: DmabufState::new(),
             viewporter_state,
             xdg_activation_state,
+            xdg_decoration_state,
             seat,
             space: Space::default(),
+            unmapped: Vec::new(),
+            windows: HashMap::new(),
             popups: PopupManager::default(),
             cursor_status: CursorImageStatus::default_named(),
             cursor: Cursor::load(),
             backend,
+            plugins: PluginHost::empty(),
+            registry,
+            config_path,
+            config_watcher: None,
+            reload_pending: false,
+            deco_rasterizer: DecoRasterizer::default(),
+            ipc,
+            last_focus: None,
+            pointer_press: None,
+            suppressed_buttons: Vec::new(),
+            screenshot_requests: Vec::new(),
             commands: VecDeque::new(),
             suppressed_keys: Vec::new(),
             needs_redraw: true,
@@ -214,9 +335,31 @@ impl Proxima {
 
     /// Runs after every batch of events, before the event loop sleeps again.
     pub fn on_loop_iteration(&mut self) {
-        self.apply_pending_commands();
+        // Commands can cause events, and plugins react to events with more
+        // commands. A few rounds settle that; a plugin ping-ponging forever
+        // just continues next iteration instead of freezing the loop.
+        for _ in 0..4 {
+            self.apply_pending_commands();
+            if !self.plugins.has_events() {
+                break;
+            }
+            self.dispatch_plugin_events();
+        }
+        if !self.killed_clients.is_empty() {
+            // We're not inside a dispatch here (this runs after all event
+            // sources), so the display isn't borrowed elsewhere.
+            let display = self.display.clone();
+            for client in std::mem::take(&mut self.killed_clients) {
+                // Runs the killed client's destructors (toplevel_destroyed, ...).
+                let _ = display
+                    .borrow_mut()
+                    .backend()
+                    .dispatch_single_client(self, client);
+            }
+        }
         self.space.refresh();
         self.popups.cleanup();
+        self.refresh_decorations();
         if std::mem::take(&mut self.needs_redraw) {
             self.backend.schedule_render();
         }
@@ -232,17 +375,90 @@ impl Proxima {
         id
     }
 
-    /// Finds the mapped window whose toplevel is this surface.
+    /// Finds the window (mapped or not) whose toplevel is this surface.
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         self.space
             .elements()
+            .chain(&self.unmapped)
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
             .cloned()
     }
 
-    /// Finds a window by id.
+    /// Finds a mapped window by id.
     pub fn window_by_id(&self, id: WindowId) -> Option<Window> {
         self.space.elements().find(|w| window_id(w) == Some(id)).cloned()
+    }
+
+    /// Whether the window currently uses server-side decorations: the client
+    /// acked a configure with mode `ServerSide` and a decorator is loaded.
+    pub fn is_ssd(&self, window: &Window) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+        self.plugins.has_decorator()
+            && window.toplevel().is_some_and(|t| {
+                t.with_committed_state(|s| s.and_then(|s| s.decoration_mode)) == Some(Mode::ServerSide)
+            })
+    }
+
+    /// The decoration insets of a window (zero without server-side decorations).
+    pub fn insets(&self, window: &Window) -> Insets {
+        window_id(window)
+            .and_then(|id| self.windows.get(&id))
+            .and_then(|m| m.decoration.as_ref())
+            .map(|d| d.layout.insets)
+            .unwrap_or(Insets::ZERO)
+    }
+
+    /// The content rectangle of a mapped window, global coordinates.
+    pub fn content_rect(&self, window: &Window) -> Option<Rect> {
+        let loc = self.space.element_location(window)?;
+        let size = window.geometry().size;
+        Some(Rect::new(loc.x, loc.y, size.w, size.h))
+    }
+
+    /// The frame rectangle (content plus decorations) of a mapped window.
+    pub fn frame_rect(&self, window: &Window) -> Option<Rect> {
+        Some(self.insets(window).grow(self.content_rect(window)?))
+    }
+
+    /// What is under a point: a client surface, a decoration, or nothing.
+    ///
+    /// Windows are checked top to bottom, each first by its surfaces (popups
+    /// included) and then by its frame, so a window's title bar correctly
+    /// covers the windows below it.
+    pub fn under(&self, point: Point<f64, Logical>) -> Option<Under> {
+        for window in self.space.elements().rev() {
+            let Some(loc) = self.space.element_location(window) else {
+                continue;
+            };
+            let render_loc = loc - window.geometry().loc;
+            if let Some((surface, offset)) =
+                window.surface_under(point - render_loc.to_f64(), WindowSurfaceType::ALL)
+            {
+                return Some(Under::Surface {
+                    window: window.clone(),
+                    surface,
+                    origin: (offset + render_loc).to_f64(),
+                });
+            }
+            let Some(deco) = window_id(window)
+                .and_then(|id| self.windows.get(&id))
+                .and_then(|m| m.decoration.as_ref())
+            else {
+                continue;
+            };
+            let Some(frame) = self.frame_rect(window) else {
+                continue;
+            };
+            let p = proxima_plugin_api::Point::new(point.x.floor() as i32, point.y.floor() as i32);
+            if frame.contains(p) {
+                let local = proxima_plugin_api::Point::new(p.x - frame.x, p.y - frame.y);
+                return Some(Under::Decoration {
+                    window: window.clone(),
+                    action: deco.layout.action_at(local),
+                });
+            }
+        }
+        None
     }
 
     /// The window that has keyboard focus, if any.
@@ -251,14 +467,13 @@ impl Proxima {
         self.window_for_surface(&focus)
     }
 
-    /// The surface under a point in global coordinates, and that surface's
-    /// origin in global coordinates (so `point - origin` is surface-local).
+    /// The client surface under a point (for pointer focus), and its origin
+    /// in global coordinates. `None` over decorations and the background.
     pub fn surface_under(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space.element_under(point).and_then(|(window, location)| {
-            window
-                .surface_under(point - location.to_f64(), WindowSurfaceType::ALL)
-                .map(|(surface, offset)| (surface, (offset + location).to_f64()))
-        })
+        match self.under(point)? {
+            Under::Surface { surface, origin, .. } => Some((surface, origin)),
+            Under::Decoration { .. } => None,
+        }
     }
 }
 
@@ -276,7 +491,7 @@ pub fn window_id(window: &Window) -> Option<WindowId> {
 ///    requests. We then call `dispatch_clients`, which decodes the requests and
 ///    calls our handler methods.
 fn init_wayland_listener(
-    display: Display<Proxima>,
+    display: Rc<RefCell<Display<Proxima>>>,
     loop_handle: &LoopHandle<'static, Proxima>,
 ) -> anyhow::Result<OsString> {
     // Picks the first free name: wayland-1, wayland-2, ... in $XDG_RUNTIME_DIR.
@@ -296,13 +511,19 @@ fn init_wayland_listener(
         })
         .map_err(|err| anyhow::anyhow!("failed to register the Wayland socket: {err}"))?;
 
+    // calloop watches the display's file descriptor; the display itself stays
+    // shared so `on_loop_iteration` can dispatch too.
+    let fd = display
+        .borrow_mut()
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("failed to get the display's file descriptor")?;
     loop_handle
         .insert_source(
-            Generic::new(display, Interest::READ, Mode::Level),
-            |_, display, state| {
-                // SAFETY: we never drop the display while the event loop runs.
-                let display = unsafe { display.get_mut() };
-                if let Err(err) = display.dispatch_clients(state) {
+            Generic::new(fd, Interest::READ, Mode::Level),
+            move |_, _, state| {
+                if let Err(err) = display.borrow_mut().dispatch_clients(state) {
                     tracing::error!(?err, "failed to dispatch client requests");
                 }
                 Ok(PostAction::Continue)

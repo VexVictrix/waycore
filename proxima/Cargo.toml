@@ -13,3 +13,7 @@ proxima-core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 proxima-config.workspace = true
+proxima-plugin-host.workspace = true
+proxima-wm-floating.workspace = true
+proxima-deco-basic.workspace = true
+proxima-keybinds.workspace = true

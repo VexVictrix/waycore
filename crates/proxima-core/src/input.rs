@@ -3,95 +3,42 @@
 //! Every input event from any backend goes through
 //! [`Proxima::process_input_event`]:
 //!
-//! - **Keys** first pass the keybinding filter. A matching combo becomes a
-//!   [`Command`] and the client never sees the key. Everything else goes to
-//!   the window with keyboard focus.
+//! - **Keys** first pass the input-filter plugins (the `keybinds` plugin is
+//!   one). A filter that consumes a key turns it into commands, and the
+//!   client never sees it. Everything else goes to the focused window.
 //! - **Pointer motion** moves the cursor and gives pointer focus to the
-//!   surface under it.
-//! - **Buttons**: a click focuses and raises the window under the cursor
-//!   (click-to-focus). Mod+left-drag moves a window, Mod+right-drag resizes it.
-//!
-//! *Mod* is Super on real hardware. Nested inside another desktop it is Alt,
-//! because host desktops (GNOME included) keep Super combos and Super+drag
-//! for themselves.
-//!
-//! The hard-coded bindings move into the `keybinds` plugin in M3.
+//!   surface under it. Over a server-side frame, no client has focus.
+//! - **Buttons** also pass the input filters first (Mod+drag lives in the
+//!   `keybinds` plugin). Then a click focuses and raises the window under the
+//!   cursor (click-to-focus), and a click on its frame runs the frame
+//!   region's action: move, resize, close, maximize.
 
-use proxima_plugin_api::{Command, WindowId};
+use proxima_plugin_api::{
+    DecoAction, Event as PluginEvent, Flow, KeyEvent, Modifiers, PointerEvent, WindowStateChange,
+};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
         KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::{FilterResult, Keysym, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, Focus, GrabStartData, MotionEvent},
+        keyboard::{FilterResult, ModifiersState, xkb},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
 
 use crate::{
     Proxima,
-    backend::Backend,
-    grabs::{Edges, MoveSurfaceGrab, ResizeSurfaceGrab},
-    state::window_id,
+    state::{Under, window_id},
 };
 
-/// Linux button codes (from `linux/input-event-codes.h`).
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-
-/// Which key acts as Mod for bindings and window dragging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModKey {
-    Super,
-    Alt,
-}
-
-impl ModKey {
-    fn is_held(self, mods: &ModifiersState) -> bool {
-        match self {
-            Self::Super => mods.logo,
-            Self::Alt => mods.alt,
-        }
-    }
-}
-
-impl Backend {
-    /// Mod is Alt when nested (the host keeps Super), Super on hardware.
-    pub fn mod_key(&self) -> ModKey {
-        match self {
-            Self::Winit(_) => ModKey::Alt,
-        }
-    }
-}
-
-/// The M1 keybindings. Returns the command for a key press, if it is bound.
-///
-/// - Mod+Enter: open a terminal
-/// - Mod+Q: close the focused window
-/// - Mod+Shift+E: quit Proxima
-///
-/// `sym` is the key's *unshifted* symbol in the first Latin layout, so the
-/// bindings stay on the same physical keys with any layout and with Shift.
-pub fn keybinding(
-    mod_key: ModKey,
-    mods: &ModifiersState,
-    sym: Keysym,
-    focused: Option<WindowId>,
-    terminal: &[String],
-) -> Option<Command> {
-    if !mod_key.is_held(mods) {
-        return None;
-    }
-    match (mods.shift, sym) {
-        (false, Keysym::Return) => Some(Command::Spawn {
-            cmd: terminal.to_vec(),
-            env: Vec::new(),
-        }),
-        (false, Keysym::q) => focused.map(Command::Close),
-        (true, Keysym::e) => Some(Command::Quit),
-        _ => None,
+fn modifiers(mods: &ModifiersState) -> Modifiers {
+    Modifiers {
+        ctrl: mods.ctrl,
+        alt: mods.alt,
+        shift: mods.shift,
+        logo: mods.logo,
     }
 }
 
@@ -121,43 +68,36 @@ impl Proxima {
         // `input` updates the keymap state (modifiers, layout) and then calls
         // our filter. `Intercept` swallows the key, `Forward` sends it to the
         // focused client.
-        let command = keyboard.input::<Option<Command>, _>(
-            self,
-            code,
-            key_state,
-            serial,
-            time,
-            |state, mods, keysym| {
-                if key_state == KeyState::Released {
-                    if let Some(i) = state.suppressed_keys.iter().position(|&k| k == code.raw()) {
-                        state.suppressed_keys.swap_remove(i);
-                        return FilterResult::Intercept(None);
-                    }
-                    return FilterResult::Forward;
+        keyboard.input::<(), _>(self, code, key_state, serial, time, |state, mods, keysym| {
+            if key_state == KeyState::Released {
+                if let Some(i) = state.suppressed_keys.iter().position(|&k| k == code.raw()) {
+                    state.suppressed_keys.swap_remove(i);
+                    return FilterResult::Intercept(());
                 }
-                let Some(sym) = keysym.raw_latin_sym_or_raw_current_sym() else {
-                    return FilterResult::Forward;
-                };
-                let focused = state.focused_window().as_ref().and_then(window_id);
-                match keybinding(
-                    state.backend.mod_key(),
-                    mods,
-                    sym,
-                    focused,
-                    &state.config.programs.terminal,
-                ) {
-                    Some(command) => {
-                        state.suppressed_keys.push(code.raw());
-                        FilterResult::Intercept(Some(command))
-                    }
-                    None => FilterResult::Forward,
+                return FilterResult::Forward;
+            }
+            // The key's unshifted symbol in the first Latin layout, so
+            // bindings stay on the same physical keys with any layout.
+            let Some(sym) = keysym.raw_latin_sym_or_raw_current_sym() else {
+                return FilterResult::Forward;
+            };
+            let key = KeyEvent {
+                name: xkb::keysym_get_name(sym),
+                keysym: sym.raw(),
+                mods: modifiers(mods),
+                pressed: true,
+            };
+            match state.with_plugins(|host, world, commands| host.on_key(world, commands, &key)) {
+                Flow::Consume => {
+                    tracing::debug!(key = key.name, "key consumed by an input filter");
+                    // The client must not see the release of a key whose
+                    // press it never saw.
+                    state.suppressed_keys.push(code.raw());
+                    FilterResult::Intercept(())
                 }
-            },
-        );
-        if let Some(Some(command)) = command {
-            tracing::debug!(?command, "keybinding");
-            self.commands.push_back(command);
-        }
+                Flow::Pass => FilterResult::Forward,
+            }
+        });
     }
 
     fn on_pointer_motion_absolute<I: InputBackend>(&mut self, event: I::PointerMotionAbsoluteEvent) {
@@ -173,10 +113,19 @@ impl Proxima {
 
         // Absolute events come as a fraction of the window; scale to the output.
         let location = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
-        let under = self.surface_under(location);
+        let under = self.under(location);
+        if matches!(under, Some(Under::Decoration { .. })) && !pointer.is_grabbed() {
+            // No client owns the pointer over a frame, so none will set the
+            // cursor: show the default arrow instead of the last app's cursor.
+            self.cursor_status = CursorImageStatus::default_named();
+        }
+        let focus = match under {
+            Some(Under::Surface { surface, origin, .. }) => Some((surface, origin)),
+            _ => None,
+        };
         pointer.motion(
             self,
-            under,
+            focus,
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
@@ -199,65 +148,100 @@ impl Proxima {
         let button = event.button_code();
         let button_state = event.state();
         let location = pointer.current_location();
+        let forward = ButtonEvent {
+            button,
+            state: button_state,
+            serial,
+            time: event.time(),
+        };
 
-        if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
-            let under = self
-                .space
-                .element_under(location)
-                .map(|(w, loc)| (w.clone(), loc));
-            match under {
-                Some((window, window_loc)) => {
-                    self.focus_window(Some(&window));
-
-                    let mod_held = self.backend.mod_key().is_held(&keyboard.modifier_state());
-                    if mod_held && (button == BTN_LEFT || button == BTN_RIGHT) {
-                        // Mod+drag: start the grab *before* forwarding the
-                        // button, so the click goes to the grab, not the client.
-                        let start_data = GrabStartData {
-                            focus: None,
-                            button,
-                            location,
-                        };
-                        if button == BTN_LEFT {
-                            let grab = MoveSurfaceGrab {
-                                start_data,
-                                window,
-                                initial_window_location: window_loc,
-                            };
-                            pointer.set_grab(self, grab, serial, Focus::Clear);
-                        } else {
-                            // Resize from the corner nearest the pointer.
-                            let size = window.geometry().size;
-                            let local = location - window_loc.to_f64();
-                            let left = local.x < f64::from(size.w) / 2.0;
-                            let top = local.y < f64::from(size.h) / 2.0;
-                            let edges = Edges {
-                                top,
-                                bottom: !top,
-                                left,
-                                right: !left,
-                            };
-                            let rect = smithay::utils::Rectangle::new(window_loc, size);
-                            let grab = ResizeSurfaceGrab::start(start_data, window, edges, rect);
-                            pointer.set_grab(self, grab, serial, Focus::Clear);
-                        }
+        match button_state {
+            ButtonState::Pressed => {
+                self.pointer_press = Some((button, location));
+                if !pointer.is_grabbed() && self.handle_press(button, location, keyboard.modifier_state()) {
+                    // Swallowed. If it started a grab (move, resize), the
+                    // grab gets the press and, later, the release that ends it.
+                    if pointer.is_grabbed() {
+                        pointer.button(self, &forward);
+                    } else {
+                        self.suppressed_buttons.push(button);
                     }
+                    pointer.frame(self);
+                    return;
                 }
-                // Clicking the background unfocuses everything.
-                None => self.focus_window(None),
+            }
+            ButtonState::Released => {
+                if self.pointer_press.is_some_and(|(b, _)| b == button) {
+                    self.pointer_press = None;
+                }
+                if let Some(i) = self.suppressed_buttons.iter().position(|&b| b == button) {
+                    self.suppressed_buttons.swap_remove(i);
+                    return;
+                }
             }
         }
-
-        pointer.button(
-            self,
-            &ButtonEvent {
-                button,
-                state: button_state,
-                serial,
-                time: event.time(),
-            },
-        );
+        pointer.button(self, &forward);
         pointer.frame(self);
+    }
+
+    /// Input filters, click-to-focus and decoration clicks for a button press.
+    /// Returns `true` when the press must not reach a client.
+    fn handle_press(
+        &mut self,
+        button: u32,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
+        mods: ModifiersState,
+    ) -> bool {
+        let under = self.under(location);
+        let window = under.as_ref().map(|u| u.window().clone());
+
+        let event = PointerEvent {
+            button,
+            pressed: true,
+            mods: modifiers(&mods),
+            position: proxima_plugin_api::Point::new(location.x as i32, location.y as i32),
+            window: window.as_ref().and_then(window_id),
+        };
+        if self.with_plugins(|host, world, commands| host.on_pointer(world, commands, &event))
+            == Flow::Consume
+        {
+            // Apply now, while the button is still held: an interactive move
+            // must start its grab before the release arrives.
+            self.apply_pending_commands();
+            return true;
+        }
+
+        self.focus_window(window.as_ref());
+        let Some(Under::Decoration { window, action }) = under else {
+            return false;
+        };
+        match action {
+            Some(DecoAction::Move) => self.start_move(&window, button, location),
+            Some(DecoAction::Resize(edges)) => self.start_resize(&window, edges, button, location),
+            Some(DecoAction::Close) => {
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.send_close();
+                }
+            }
+            Some(DecoAction::Maximize) => {
+                if let Some(id) = window_id(&window) {
+                    self.commands.push_back(proxima_plugin_api::Command::SetState(
+                        id,
+                        WindowStateChange::ToggleMaximize,
+                    ));
+                }
+            }
+            Some(DecoAction::Custom(region)) => {
+                if let Some(id) = window_id(&window) {
+                    self.plugins
+                        .queue_event(PluginEvent::DecorationClicked { id, region });
+                }
+            }
+            // Minimize and the window menu need a taskbar / menu first.
+            _ => {}
+        }
+        // Frame pixels never pass clicks to the app.
+        true
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {
@@ -287,84 +271,5 @@ impl Proxima {
         }
         pointer.axis(self, frame);
         pointer.frame(self);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mods(alt: bool, logo: bool, shift: bool) -> ModifiersState {
-        ModifiersState {
-            alt,
-            logo,
-            shift,
-            ..Default::default()
-        }
-    }
-
-    const TERM: &[&str] = &["gnome-terminal"];
-
-    fn bind(mod_key: ModKey, m: ModifiersState, sym: Keysym, focused: Option<WindowId>) -> Option<Command> {
-        let term: Vec<String> = TERM.iter().map(|s| s.to_string()).collect();
-        keybinding(mod_key, &m, sym, focused, &term)
-    }
-
-    #[test]
-    fn mod_enter_spawns_terminal() {
-        assert_eq!(
-            bind(ModKey::Super, mods(false, true, false), Keysym::Return, None),
-            Some(Command::Spawn {
-                cmd: vec!["gnome-terminal".into()],
-                env: vec![]
-            })
-        );
-    }
-
-    #[test]
-    fn mod_q_closes_focused_window_only() {
-        let id = WindowId(7);
-        assert_eq!(
-            bind(ModKey::Super, mods(false, true, false), Keysym::q, Some(id)),
-            Some(Command::Close(id))
-        );
-        assert_eq!(
-            bind(ModKey::Super, mods(false, true, false), Keysym::q, None),
-            None
-        );
-    }
-
-    #[test]
-    fn mod_shift_e_quits_but_mod_e_does_not() {
-        assert_eq!(
-            bind(ModKey::Super, mods(false, true, true), Keysym::e, None),
-            Some(Command::Quit)
-        );
-        assert_eq!(
-            bind(ModKey::Super, mods(false, true, false), Keysym::e, None),
-            None
-        );
-    }
-
-    #[test]
-    fn nested_mod_is_alt() {
-        assert_eq!(
-            bind(ModKey::Alt, mods(true, false, true), Keysym::e, None),
-            Some(Command::Quit)
-        );
-        // Super does nothing when Alt is the Mod key.
-        assert_eq!(bind(ModKey::Alt, mods(false, true, true), Keysym::e, None), None);
-    }
-
-    #[test]
-    fn plain_keys_are_not_bound() {
-        assert_eq!(
-            bind(ModKey::Super, mods(false, false, false), Keysym::q, None),
-            None
-        );
-        assert_eq!(
-            bind(ModKey::Super, mods(false, false, false), Keysym::Escape, None),
-            None
-        );
     }
 }

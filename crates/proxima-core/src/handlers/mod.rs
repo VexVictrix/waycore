@@ -13,16 +13,19 @@
 //!
 //! [`Proxima::new`]: crate::Proxima::new
 
+mod buffers;
 mod compositor;
 mod data_device;
+mod xdg_activation;
 mod xdg_shell;
 
 use smithay::{
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     wayland::{
-        output::OutputHandler, pointer_constraints::PointerConstraintsHandler,
-        selection::data_device::set_data_device_focus,
+        output::OutputHandler,
+        pointer_constraints::PointerConstraintsHandler,
+        selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
     },
 };
 
@@ -52,7 +55,10 @@ impl SeatHandler for Proxima {
         tracing::debug!(?focused, "keyboard focus changed");
         // Only the focused client may read the clipboard.
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
-        set_data_device_focus(&self.display_handle, seat, client);
+        set_data_device_focus(&self.display_handle, seat, client.clone());
+        if self.primary_selection_state.is_some() {
+            set_primary_focus(&self.display_handle, seat, client);
+        }
     }
 }
 

@@ -46,8 +46,11 @@ proxima-plugin-api = { path = "crates/proxima-plugin-api" }
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "46643d204d61eef18bfb17faa814559af70504ed", default-features = false }
 
 anyhow = "1"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 xcursor = "0.3"
+# D-Bus, for exporting the session environment (DESIGN.md section 8).
+zbus = "5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

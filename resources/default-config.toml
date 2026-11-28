@@ -1,11 +1,17 @@
-# Proxima configuration.
+# Proxima configuration: reference copy of the defaults.
 #
-# Copy to ~/.config/proxima/config.toml and edit. Every option is optional;
-# the values below are the defaults.
+# Proxima does NOT read this file. It reads ~/.config/proxima/config.toml
+# (or $XDG_CONFIG_HOME/proxima/config.toml, or `proxima --config <path>`).
+# Copy this file there and edit it. Every option is optional; the values
+# below are the defaults. The startup log says which file was loaded.
 
 [programs]
-# Started by Super+Enter. A program and its arguments; not run through a shell.
-terminal = ["foot"]
+# Started by Mod+Enter (Super on hardware, Alt when nested).
+# A program and its arguments; not run through a shell.
+terminal = ["gnome-terminal"]
+# Started once at startup, in order, after the session environment is set up.
+# e.g. autostart = [["gnome-terminal"], ["mako"]]
+autostart = []
 
 [input.keyboard]
 # Passed to xkbcommon; same meaning as setxkbmap / sway's xkb_* options.
@@ -19,3 +25,8 @@ xkb_rules = ""
 # Milliseconds before a held key repeats, and repeats per second.
 repeat_delay = 600
 repeat_rate = 25
+
+[clipboard]
+# Middle-click paste (select text to copy, middle-click to paste).
+# Off by default: apps aren't offered the protocol unless this is true.
+primary_selection = false

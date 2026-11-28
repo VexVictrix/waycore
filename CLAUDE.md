@@ -31,7 +31,7 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 ## Working conventions
 
 - Work milestone by milestone (M0 to M6 in DESIGN.md section 10), and tick off the checklist items as they land.
-- Develop with the nested winit backend until M4.
+- Develop with the nested winit backend until M4. To test D-Bus-started apps (gnome-terminal, Nautilus) nested, run `dbus-run-session cargo run`: Proxima never exports its environment to the host desktop's bus or systemd.
 - Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before committing. (`--workspace` includes `proximactl`, which is left out of `default-members` so a bare `cargo run` starts the compositor.)
 - Use `tracing` for logs, not `println!`.
 - Use smallvil and anvil, in the Smithay repo, as reference code.

@@ -303,7 +303,7 @@ mod tests {
         }
     }
 
-    const TERM: &[&str] = &["foot"];
+    const TERM: &[&str] = &["gnome-terminal"];
 
     fn bind(mod_key: ModKey, m: ModifiersState, sym: Keysym, focused: Option<WindowId>) -> Option<Command> {
         let term: Vec<String> = TERM.iter().map(|s| s.to_string()).collect();
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(
             bind(ModKey::Super, mods(false, true, false), Keysym::Return, None),
             Some(Command::Spawn {
-                cmd: vec!["foot".into()],
+                cmd: vec!["gnome-terminal".into()],
                 env: vec![]
             })
         );

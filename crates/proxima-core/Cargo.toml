@@ -9,15 +9,18 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 proxima-config.workspace = true
 proxima-plugin-api.workspace = true
 tracing.workspace = true
 xcursor.workspace = true
+zbus.workspace = true
 
 [dependencies.smithay]
 workspace = true
 features = [
     "backend_winit",    # nested development backend (a window in your desktop)
+    "backend_drm",      # DRM types; needed for linux-dmabuf feedback
     "renderer_gl",      # GlesRenderer
     "wayland_frontend", # the Wayland protocol server side
     "desktop",          # Space, Window, PopupManager

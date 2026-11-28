@@ -20,23 +20,39 @@ pub struct Config {
     pub programs: Programs,
     /// Input device settings.
     pub input: Input,
+    /// Copy and paste.
+    pub clipboard: Clipboard,
 }
 
 /// Programs Proxima starts for you.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Programs {
-    /// Terminal started by Super+Enter, as a program followed by its arguments.
-    /// Not run through a shell.
+    /// Terminal started by Mod+Enter (Super on hardware, Alt when nested), as
+    /// a program followed by its arguments. Not run through a shell.
     pub terminal: Vec<String>,
+    /// Programs started once when Proxima starts, in order. Each entry is a
+    /// program followed by its arguments (no shell), e.g. `[["gnome-terminal"]]`.
+    pub autostart: Vec<Vec<String>>,
 }
 
 impl Default for Programs {
     fn default() -> Self {
         Self {
-            terminal: vec!["foot".into()],
+            terminal: vec!["gnome-terminal".into()],
+            autostart: Vec::new(),
         }
     }
+}
+
+/// Copy and paste.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clipboard {
+    /// Middle-click paste ("primary selection": selecting text copies it,
+    /// middle-click pastes it). Off by default: the protocol isn't even
+    /// offered to apps unless this is `true`. Takes effect at startup.
+    pub primary_selection: bool,
 }
 
 /// Input device settings.
@@ -160,7 +176,25 @@ mod tests {
         .unwrap();
         assert_eq!(config.input.keyboard.xkb_layout, "us,de");
         assert_eq!(config.input.keyboard.repeat_rate, 25);
-        assert_eq!(config.programs.terminal, vec!["foot".to_string()]);
+        assert_eq!(config.programs.terminal, vec!["gnome-terminal".to_string()]);
+        assert!(!config.clipboard.primary_selection);
+    }
+
+    #[test]
+    fn autostart_and_primary_selection_parse() {
+        let config = Config::from_toml(
+            r#"
+            [programs]
+            autostart = [["gnome-terminal"], ["mako", "--anchor", "top-right"]]
+
+            [clipboard]
+            primary_selection = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.programs.autostart.len(), 2);
+        assert_eq!(config.programs.autostart[1][0], "mako");
+        assert!(config.clipboard.primary_selection);
     }
 
     #[test]

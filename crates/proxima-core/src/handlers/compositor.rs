@@ -15,12 +15,14 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface,
+            with_states,
         },
+        shell::xdg::XdgToplevelSurfaceData,
         shm::{ShmHandler, ShmState},
     },
 };
 
-use crate::{ClientState, Proxima, grabs::resize_grab};
+use crate::{ClientState, Proxima, grabs::resize_grab, state::window_id};
 
 impl CompositorHandler for Proxima {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -69,6 +71,18 @@ impl Proxima {
             && let Some(toplevel) = window.toplevel()
             && !toplevel.is_initial_configure_sent()
         {
+            // By now the client has sent its app_id and title (they come before
+            // the first commit), so this is the first moment worth logging.
+            let (app_id, title) = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|data| data.lock().ok())
+                    .map(|data| (data.app_id.clone(), data.title.clone()))
+                    .unwrap_or_default()
+            });
+            let id = window_id(&window);
+            tracing::info!(?id, ?app_id, ?title, "window opened");
             // No size: let the client pick its own. The WM plugin decides this from M3.
             toplevel.send_configure();
         }

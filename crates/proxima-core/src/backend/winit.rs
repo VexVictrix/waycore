@@ -96,6 +96,7 @@ pub fn register(
         .handle()
         .insert_source(winit_loop, |event, _, state| match event {
             WinitEvent::Resized { size, .. } => {
+                tracing::debug!(?size, "winit window resized");
                 let Backend::Winit(data) = &mut state.backend;
                 let mode = Mode {
                     size,
@@ -144,6 +145,10 @@ fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
     // damage tracker skip pixels that are still correct. 0 means "unknown,
     // redraw everything". Before the first frame the EGL surface has never been
     // drawn to and some drivers (NVIDIA) report an error if we ask, so we don't.
+    //
+    // Known issue: on NVIDIA the query sometimes fails with EGL_BAD_SURFACE
+    // around frames that contain client dmabufs (Smithay logs it as an ERROR).
+    // Harmless: we get `None`, use 0, and redraw that frame in full.
     let age = if data.presented_once {
         data.backend.buffer_age().unwrap_or(0)
     } else {

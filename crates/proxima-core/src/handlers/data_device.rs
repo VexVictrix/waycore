@@ -17,6 +17,7 @@ use smithay::{
     wayland::selection::{
         SelectionHandler,
         data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
+        primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
     },
 };
 
@@ -29,6 +30,18 @@ impl SelectionHandler for Proxima {
 impl DataDeviceHandler for Proxima {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device_state
+    }
+}
+
+/// Middle-click paste. Only reachable when the global exists, which is only
+/// when `clipboard.primary_selection = true` (decision 11).
+impl PrimarySelectionHandler for Proxima {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        // Smithay only calls this for clients bound to the global, and the
+        // global is never created while the state is `None`.
+        self.primary_selection_state
+            .as_mut()
+            .expect("primary selection used without its global")
     }
 }
 

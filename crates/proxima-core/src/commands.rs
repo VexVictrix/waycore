@@ -4,7 +4,7 @@
 //! and plugins later. They are applied in order once per event-loop
 //! iteration, never in the middle of handling another event.
 
-use std::{ffi::OsStr, process::Stdio};
+use std::{os::unix::process::CommandExt as _, process::Stdio};
 
 use proxima_plugin_api::Command;
 use smithay::{desktop::Window, utils::SERIAL_COUNTER};
@@ -12,6 +12,13 @@ use smithay::{desktop::Window, utils::SERIAL_COUNTER};
 use crate::Proxima;
 
 impl Proxima {
+    /// Queues the `programs.autostart` commands from the config.
+    pub fn run_autostart(&mut self) {
+        for cmd in self.config.programs.autostart.clone() {
+            self.commands.push_back(Command::Spawn { cmd, env: Vec::new() });
+        }
+    }
+
     /// Applies all queued commands, in order.
     pub fn apply_pending_commands(&mut self) {
         while let Some(command) = self.commands.pop_front() {
@@ -21,7 +28,7 @@ impl Proxima {
 
     fn apply_command(&mut self, command: Command) {
         match command {
-            Command::Spawn { cmd, env } => spawn(&cmd, &env, &self.socket_name),
+            Command::Spawn { cmd, env } => spawn(&cmd, &env, self.session_env.vars()),
             Command::Quit => self.quit(),
             Command::Close(id) => match self.window_by_id(id).as_ref().and_then(Window::toplevel) {
                 // Asks politely; the client decides when (and whether) to close.
@@ -62,8 +69,13 @@ impl Proxima {
             }
         }
         // Send the activated/deactivated states to every client that changed.
+        // A brand-new window hasn't done its initial commit yet; it must not
+        // get a configure before that. Its pending state (activated) goes out
+        // with the initial configure instead (see `handle_xdg_commit`).
         for window in self.space.elements() {
-            if let Some(toplevel) = window.toplevel() {
+            if let Some(toplevel) = window.toplevel()
+                && toplevel.is_initial_configure_sent()
+            {
                 toplevel.send_pending_configure();
             }
         }
@@ -73,11 +85,18 @@ impl Proxima {
 
 /// Starts a program connected to Proxima.
 ///
-/// Children get `WAYLAND_DISPLAY` pointing at our socket, so they open inside
-/// Proxima instead of the host desktop. A small thread waits for each child so
-/// finished programs don't linger as zombie processes. M2 replaces this with
-/// proper session handling (setsid, D-Bus activation environment).
-fn spawn(cmd: &[String], env: &[(String, String)], socket_name: &OsStr) {
+/// The child gets Proxima's own environment, plus the session variables
+/// (`WAYLAND_DISPLAY` pointing at our socket, `XDG_CURRENT_DESKTOP`, ...),
+/// plus the command's own `env`.
+///
+/// Process handling, in plain words:
+/// - **setsid**: the program gets its own session, detached from whatever
+///   terminal started Proxima, so Ctrl+C there doesn't kill your apps.
+/// - **double fork**: we start a short-lived middle process, which starts the
+///   real program and exits at once. The program is then adopted by init
+///   (PID 1), which cleans it up when it exits, so it never lingers as a
+///   "zombie" in our process table, and we never have to wait for it.
+fn spawn(cmd: &[String], extra_env: &[(String, String)], session_env: &[(String, String)]) {
     let Some((program, args)) = cmd.split_first() else {
         tracing::warn!("Spawn: empty command");
         return;
@@ -85,18 +104,38 @@ fn spawn(cmd: &[String], env: &[(String, String)], socket_name: &OsStr) {
     let mut command = std::process::Command::new(program);
     command
         .args(args)
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .env("WAYLAND_DISPLAY", socket_name)
+        .envs(session_env.iter().map(|(k, v)| (k, v)))
+        .envs(extra_env.iter().map(|(k, v)| (k, v)))
+        // A socket fd inherited from whoever started Proxima would win over
+        // WAYLAND_DISPLAY in libwayland; never pass it on.
+        .env_remove("WAYLAND_SOCKET")
         .stdin(Stdio::null());
 
+    // SAFETY: the closure runs in the forked child before `exec`. It only
+    // calls `fork`, `setsid` and `_exit`, which are async-signal-safe, and
+    // touches no memory shared with the parent.
+    unsafe {
+        command.pre_exec(|| {
+            match libc::fork() {
+                -1 => return Err(std::io::Error::last_os_error()),
+                // The middle process: exit right away; the grandchild runs on.
+                0 => {}
+                _ => libc::_exit(0),
+            }
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     match command.spawn() {
-        Ok(mut child) => {
-            tracing::info!(?cmd, pid = child.id(), "spawned");
-            let reaper = std::thread::Builder::new()
-                .name("proxima-reaper".into())
-                .spawn(move || child.wait());
-            if let Err(err) = reaper {
-                tracing::warn!(%err, "failed to start a reaper thread");
+        Ok(mut middle) => {
+            // Returns almost immediately: the middle process exits right after
+            // forking. Waiting collects it so it doesn't become a zombie.
+            match middle.wait() {
+                Ok(_) => tracing::info!(?cmd, "spawned"),
+                Err(err) => tracing::warn!(?cmd, %err, "spawned, but failed to collect the helper process"),
             }
         }
         Err(err) => tracing::warn!(?cmd, %err, "failed to spawn"),

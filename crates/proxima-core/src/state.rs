@@ -19,15 +19,18 @@ use smithay::{
     utils::{Logical, Point},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
+        dmabuf::DmabufState,
         output::OutputManagerState,
-        selection::data_device::DataDeviceState,
+        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::xdg::XdgShellState,
         shm::ShmState,
         socket::ListeningSocketSource,
+        viewporter::ViewporterState,
+        xdg_activation::XdgActivationState,
     },
 };
 
-use crate::{backend::Backend, cursor::Cursor};
+use crate::{backend::Backend, cursor::Cursor, session::SessionEnv};
 
 /// All compositor state, in one struct.
 ///
@@ -63,6 +66,16 @@ pub struct Proxima {
     pub seat_state: SeatState<Proxima>,
     /// `wl_data_device_manager`: clipboard and drag-and-drop.
     pub data_device_state: DataDeviceState,
+    /// `zwp_primary_selection_device_manager_v1`: middle-click paste. `None`
+    /// (no global at all) unless `clipboard.primary_selection = true`.
+    pub primary_selection_state: Option<PrimarySelectionState>,
+    /// `zwp_linux_dmabuf_v1`: buffers in GPU memory. The global itself is
+    /// created by the backend, which knows the renderer's formats.
+    pub dmabuf_state: DmabufState,
+    /// `wp_viewporter`: lets a client scale or crop its buffer (video players).
+    pub viewporter_state: ViewporterState,
+    /// `xdg_activation_v1`: one app handing focus to another window.
+    pub xdg_activation_state: XdgActivationState,
 
     // Desktop model
     /// The seat: one keyboard focus and one pointer, shared by all input devices.
@@ -79,6 +92,8 @@ pub struct Proxima {
 
     // Proxima-specific
     pub backend: Backend,
+    /// Environment for spawned programs, and its export to D-Bus/systemd.
+    pub session_env: SessionEnv,
     /// Commands waiting to be applied. Drained once per event-loop iteration.
     pub commands: VecDeque<Command>,
     /// Keys whose press we swallowed for a keybinding. Their release must be
@@ -109,6 +124,14 @@ impl Proxima {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         // Planned for M2, but pulled into M1: foot refuses to start without it.
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        // Decision 11: middle-click paste is off unless the config turns it on,
+        // and then the global isn't even created.
+        let primary_selection_state = config
+            .clipboard
+            .primary_selection
+            .then(|| PrimarySelectionState::new::<Self>(&dh));
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -132,6 +155,7 @@ impl Proxima {
         seat.add_pointer();
 
         let socket_name = init_wayland_listener(display, &loop_handle)?;
+        let session_env = SessionEnv::new(&socket_name);
 
         let mut state = Self {
             start_time: Instant::now(),
@@ -146,6 +170,10 @@ impl Proxima {
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
+            dmabuf_state: DmabufState::new(),
+            viewporter_state,
+            xdg_activation_state,
             seat,
             space: Space::default(),
             popups: PopupManager::default(),
@@ -156,10 +184,16 @@ impl Proxima {
             suppressed_keys: Vec::new(),
             needs_redraw: true,
             next_window_id: 1,
+            session_env,
         };
-        state
-            .backend
-            .init_outputs(&state.display_handle, &mut state.space);
+        let Self {
+            backend,
+            display_handle,
+            space,
+            dmabuf_state,
+            ..
+        } = &mut state;
+        backend.init_globals(display_handle, space, dmabuf_state);
         Ok(state)
     }
 

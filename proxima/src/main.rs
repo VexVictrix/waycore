@@ -11,7 +11,8 @@ fn main() -> anyhow::Result<()> {
     init_logging();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting Proxima");
 
-    let config = Config::load(None);
+    let config = Config::load(parse_args()?.config.as_deref());
+    proxima_core::session::SessionEnv::check_dbus();
 
     // The event loop sleeps until something is ready (a client message, an
     // input event, a timer), runs that source's callback, then sleeps again.
@@ -28,13 +29,47 @@ fn main() -> anyhow::Result<()> {
     )?;
     backend::winit::register(&mut event_loop, winit_loop)?;
 
-    let socket = state.socket_name.to_string_lossy();
+    let socket = state.socket_name.to_string_lossy().into_owned();
     tracing::info!("listening on {socket}; try: WAYLAND_DISPLAY={socket} foot");
+
+    // DESIGN.md section 8: export the environment *before* starting anything,
+    // so D-Bus-activated apps (gnome-terminal-server) find our socket.
+    let nested = state.backend.is_nested();
+    state.session_env.export(nested);
+    state.run_autostart();
 
     event_loop.run(None, &mut state, |state| state.on_loop_iteration())?;
 
     tracing::info!("Proxima exited cleanly");
     Ok(())
+}
+
+/// Command-line flags.
+#[derive(Default)]
+struct Args {
+    /// `--config <path>`: use this config file instead of the default one.
+    config: Option<std::path::PathBuf>,
+}
+
+fn parse_args() -> anyhow::Result<Args> {
+    let mut args = Args::default();
+    let mut iter = std::env::args_os().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--config") => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--config needs a path"))?;
+                args.config = Some(path.into());
+            }
+            Some("-h" | "--help") => {
+                eprintln!("usage: proxima [--config <path>]");
+                std::process::exit(0);
+            }
+            _ => anyhow::bail!("unknown argument {arg:?} (try --help)"),
+        }
+    }
+    Ok(args)
 }
 
 /// Logs to stderr. Filter with `RUST_LOG`, e.g. `RUST_LOG=proxima_core=debug`

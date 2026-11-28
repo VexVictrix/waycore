@@ -12,6 +12,7 @@
 //! - [`commands`]: applies [`Command`](proxima_plugin_api::Command)s; focus.
 //! - [`render`]: render elements and frame callbacks.
 //! - [`cursor`]: the xcursor theme image.
+//! - [`session`]: environment for apps, exported to D-Bus and systemd.
 //! - [`state`]: the [`Proxima`] struct and the Wayland socket.
 
 pub mod backend;
@@ -21,6 +22,7 @@ pub mod grabs;
 pub mod handlers;
 pub mod input;
 pub mod render;
+pub mod session;
 pub mod state;
 
 pub use state::{ClientState, Proxima};

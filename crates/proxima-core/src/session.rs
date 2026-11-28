@@ -1,0 +1,255 @@
+//! Session environment: making apps (and D-Bus) find Proxima.
+//!
+//! Apps find the compositor through environment variables, mainly
+//! `WAYLAND_DISPLAY`. Programs Proxima starts itself get them directly
+//! ([`SessionEnv::vars`] is added to every spawned child). But many desktop
+//! apps are started by the **D-Bus session bus** instead: `gnome-terminal` is
+//! only a launcher that asks the bus for `org.gnome.Terminal`, and the bus
+//! starts `gnome-terminal-server`. That server is a child of the bus (or of
+//! `systemd --user`), not of Proxima, so it only sees Proxima's variables if
+//! we push them into the bus's *activation environment* and systemd's
+//! environment. That's what [`SessionEnv::export`] does, like
+//! `dbus-update-activation-environment --systemd` (DESIGN.md section 8).
+//!
+//! **Nested safety.** Your host desktop shares the same session bus and
+//! `systemd --user`. Exporting `WAYLAND_DISPLAY=wayland-2` there would send
+//! your real desktop's D-Bus-started apps into Proxima. So when nested we
+//! export only to a *private* bus (run `dbus-run-session cargo run`), and
+//! never to systemd.
+
+use std::{collections::HashMap, ffi::OsStr, path::Path};
+
+use zbus::blocking::Connection;
+
+/// The variables Proxima sets for its session.
+pub struct SessionEnv {
+    vars: Vec<(String, String)>,
+    /// Names exported to systemd, to unset again on exit.
+    exported_to_systemd: Vec<String>,
+}
+
+/// Where to export the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportTargets {
+    pub dbus: bool,
+    pub systemd: bool,
+}
+
+/// Decides where to export. On hardware: both. Nested: only a private bus.
+pub fn export_targets(nested: bool, private_bus: bool) -> ExportTargets {
+    ExportTargets {
+        dbus: !nested || private_bus,
+        systemd: !nested,
+    }
+}
+
+/// Whether `bus_address` points somewhere other than the login session's
+/// standard bus at `$XDG_RUNTIME_DIR/bus`, e.g. a bus from `dbus-run-session`.
+pub fn is_private_bus(bus_address: Option<&str>, runtime_dir: Option<&str>) -> bool {
+    let Some(address) = bus_address.filter(|a| !a.is_empty()) else {
+        // Unset: libraries fall back to $XDG_RUNTIME_DIR/bus, the shared one.
+        return false;
+    };
+    match runtime_dir {
+        Some(dir) => !address.contains(&format!("{}/bus", dir.trim_end_matches('/'))),
+        None => true,
+    }
+}
+
+impl SessionEnv {
+    /// Builds the variable set for a Wayland socket name such as `wayland-1`.
+    pub fn new(socket_name: &OsStr) -> Self {
+        let vars = vec![
+            (
+                "WAYLAND_DISPLAY".into(),
+                socket_name.to_string_lossy().into_owned(),
+            ),
+            ("XDG_SESSION_TYPE".into(), "wayland".into()),
+            // Portals and some apps pick behaviour by desktop name.
+            ("XDG_CURRENT_DESKTOP".into(), "Proxima".into()),
+            ("XDG_SESSION_DESKTOP".into(), "proxima".into()),
+        ];
+        Self {
+            vars,
+            exported_to_systemd: Vec::new(),
+        }
+    }
+
+    /// The variables to give every child process.
+    pub fn vars(&self) -> &[(String, String)] {
+        &self.vars
+    }
+
+    /// Warns loudly if there is no D-Bus session bus at all. Without one,
+    /// gnome-terminal and most GNOME apps can't start.
+    pub fn check_dbus() {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .filter(|a| !a.is_empty());
+        let default_socket = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join("bus"));
+        if address.is_none() && !default_socket.is_some_and(|p| p.exists()) {
+            tracing::warn!(
+                "no D-Bus session bus found (DBUS_SESSION_BUS_ADDRESS is unset and $XDG_RUNTIME_DIR/bus \
+                 doesn't exist). Many apps, including gnome-terminal, won't start. \
+                 Start Proxima with `dbus-run-session proxima`."
+            );
+        }
+    }
+
+    /// Pushes the variables into the D-Bus activation environment and
+    /// systemd's user environment, as `targets` allows.
+    ///
+    /// Blocking: call it before the event loop starts, never from a handler.
+    /// Failures are logged, never fatal.
+    pub fn export(&mut self, nested: bool) {
+        let private_bus = is_private_bus(
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        let targets = export_targets(nested, private_bus);
+        if nested && !targets.dbus {
+            tracing::warn!(
+                "nested on your desktop's own D-Bus session: not exporting WAYLAND_DISPLAY there, \
+                 or your desktop's apps would open inside Proxima. D-Bus-started apps \
+                 (gnome-terminal, Nautilus) will open on the host instead. \
+                 For a private bus, run: dbus-run-session cargo run"
+            );
+        }
+        if !targets.dbus && !targets.systemd {
+            return;
+        }
+
+        let connection = match Connection::session() {
+            Ok(connection) => connection,
+            Err(err) => {
+                tracing::warn!(%err, "can't connect to the D-Bus session bus; environment not exported");
+                return;
+            }
+        };
+
+        if targets.dbus {
+            let vars: HashMap<&str, &str> = self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            match connection.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "UpdateActivationEnvironment",
+                &(vars,),
+            ) {
+                Ok(_) => tracing::info!("exported the session environment to D-Bus"),
+                Err(err) => tracing::warn!(%err, "failed to update the D-Bus activation environment"),
+            }
+        }
+
+        if targets.systemd {
+            let assignments: Vec<String> = self.vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            match connection.call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "SetEnvironment",
+                &(assignments,),
+            ) {
+                Ok(_) => {
+                    tracing::info!("exported the session environment to systemd --user");
+                    self.exported_to_systemd = self.vars.iter().map(|(k, _)| k.clone()).collect();
+                }
+                // Expected without systemd (seatd/elogind systems).
+                Err(err) => tracing::info!(%err, "systemd --user not available; skipped"),
+            }
+        }
+    }
+}
+
+impl Drop for SessionEnv {
+    /// Removes our variables from systemd again, so a stale `WAYLAND_DISPLAY`
+    /// doesn't leak into the next session (DESIGN.md section 8, step 7).
+    ///
+    /// The D-Bus activation environment can't unset variables; a private bus
+    /// goes away with Proxima anyway, and on a real login the next compositor
+    /// overwrites them.
+    fn drop(&mut self) {
+        if self.exported_to_systemd.is_empty() {
+            return;
+        }
+        let names = std::mem::take(&mut self.exported_to_systemd);
+        let result = Connection::session().and_then(|connection| {
+            connection.call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "UnsetEnvironment",
+                &(names,),
+            )
+        });
+        match result {
+            Ok(_) => tracing::info!("removed the session environment from systemd --user"),
+            Err(err) => tracing::warn!(%err, "failed to unset the systemd environment"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUNTIME: Option<&str> = Some("/run/user/1000");
+
+    #[test]
+    fn standard_bus_is_not_private() {
+        assert!(!is_private_bus(Some("unix:path=/run/user/1000/bus"), RUNTIME));
+        assert!(!is_private_bus(None, RUNTIME));
+        assert!(!is_private_bus(Some(""), RUNTIME));
+    }
+
+    #[test]
+    fn dbus_run_session_bus_is_private() {
+        assert!(is_private_bus(
+            Some("unix:path=/tmp/dbus-AbCdEf,guid=0123456789abcdef"),
+            RUNTIME
+        ));
+        assert!(is_private_bus(Some("unix:abstract=/tmp/dbus-xyz"), RUNTIME));
+    }
+
+    #[test]
+    fn hardware_exports_everywhere() {
+        assert_eq!(
+            export_targets(false, false),
+            ExportTargets {
+                dbus: true,
+                systemd: true
+            }
+        );
+    }
+
+    #[test]
+    fn nested_never_touches_host_bus_or_systemd() {
+        assert_eq!(
+            export_targets(true, false),
+            ExportTargets {
+                dbus: false,
+                systemd: false
+            }
+        );
+        assert_eq!(
+            export_targets(true, true),
+            ExportTargets {
+                dbus: true,
+                systemd: false
+            }
+        );
+    }
+
+    #[test]
+    fn env_contains_socket_and_desktop() {
+        let env = SessionEnv::new(OsStr::new("wayland-3"));
+        assert!(
+            env.vars()
+                .contains(&("WAYLAND_DISPLAY".into(), "wayland-3".into()))
+        );
+        assert!(
+            env.vars()
+                .contains(&("XDG_CURRENT_DESKTOP".into(), "Proxima".into()))
+        );
+    }
+}

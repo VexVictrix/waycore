@@ -361,6 +361,16 @@ D-Bus is a message bus for local IPC. Programs connect to a bus daemon (dbus-dae
 6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Proxima's environment directly.
 7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session.
 
+### Nested sessions
+
+Nested (winit backend), Proxima shares your desktop's session bus and `systemd --user`. Exporting `WAYLAND_DISPLAY` there would make your real desktop's D-Bus-started apps (gnome-terminal, Nautilus) open inside Proxima. So:
+
+- On real hardware: export to the session bus and to systemd.
+- Nested on the desktop's own bus (`$XDG_RUNTIME_DIR/bus`): export nothing and log a warning. D-Bus-started apps then open on the host.
+- Nested on a private bus: export to that bus only. Run `dbus-run-session cargo run` to test gnome-terminal and friends nested; the bus starts its own `gnome-terminal-server`, portals and so on, all inside Proxima.
+
+`proxima --config <path>` runs with another config file, e.g. one whose `programs.autostart` starts gnome-terminal.
+
 ### Other session pieces apps expect
 
 - **xdg-desktop-portal** — file choosers, dark-mode setting, open-URI, screenshots; used by GTK4, Firefox and every Flatpak. Ship `/usr/share/xdg-desktop-portal/proxima-portals.conf` with `default=gtk`; the portal matches it against `XDG_CURRENT_DESKTOP=Proxima`. Screen-cast portals need screencopy (post-MVP).
@@ -427,7 +437,7 @@ Exit: `cargo run` opens a window filled with a solid colour and quits on Escape.
 - [x] `tracing` + `tracing-subscriber` logging, `RUST_LOG` filters
 - [x] calloop `EventLoop`, `Display`, `ListeningSocketSource`, `ClientState`
 - [x] winit backend: window, `GlesRenderer`, `OutputDamageTracker`, clear colour
-- [ ] Read smallvil end to end before writing M1
+- [x] Read smallvil end to end before writing M1
 
 ### M1 — First windows
 
@@ -449,13 +459,17 @@ Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Proxi
 
 Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-editor launch; copy/paste works between them.
 
-- [ ] Environment setup and export over D-Bus and systemd with `zbus` (section 8)
-- [ ] `Command::Spawn` with proper process handling (setsid, reap children, inherit env)
-- [ ] Clipboard and drag-and-drop (`wl_data_device_manager` already landed in M1; verify copy/paste between apps here); primary selection (middle-click paste) behind a config option, off by default
-- [ ] linux-dmabuf (feedback from the renderer's formats), viewporter
-- [ ] xdg-activation: focus windows opened from the terminal
-- [ ] Popup positioning (xdg\_positioner constraints: flip/slide inside the output)
-- [ ] Test matrix: GTK3, GTK4, Qt6, Electron (VS Code), Firefox, Chromium (`--ozone-platform=wayland`)
+- [x] Environment setup and export over D-Bus and systemd with `zbus` (section 8). Nested runs export only to a private bus, never to the host's bus or systemd (see "Nested sessions" in section 8)
+- [x] `Command::Spawn` with proper process handling: setsid, double fork (init reaps the program, no reaper threads), Proxima's env plus the session variables; `programs.autostart` in config
+- [x] Clipboard and drag-and-drop (`wl_data_device_manager`, since M1); primary selection only with `[clipboard] primary_selection = true`, otherwise the global isn't created (verified with foot). Copy/paste between two apps still to be checked by hand
+- [x] linux-dmabuf v4 with feedback (render node from the EGL device; falls back to v3), viewporter
+- [x] xdg-activation: tokens only for the client with the latest keyboard/pointer enter, valid 10 s
+- [x] Popup positioning (xdg\_positioner constraints: flip/slide inside the output) and popup grabs (menus take input, click outside dismisses)
+- [ ] Test matrix (nested, private bus): gnome-terminal GTK3 ✓ (second window reuses the D-Bus-activated server ✓), Nautilus GTK4 ✓, VS Code Electron/Wayland ✓, Firefox ✓ (checked by hand). Not installed yet: Qt6, Chromium, gnome-text-editor
+
+**Fixed along the way.** Focusing a new window sent its first `configure` before the client's initial commit, which xdg-shell doesn't allow. Windows now get their activated state with the initial configure instead.
+
+**Known issue (NVIDIA, nested).** `eglQuerySurface(EGL_BUFFER_AGE_EXT)` on the winit window sometimes fails with `EGL_BAD_SURFACE` around frames that contain client dmabufs; Smithay logs it as an ERROR. Harmless: the frame is redrawn in full. Revisit with the udev backend (M4), which doesn't use an EGL window surface.
 
 ### M3 — Plugin API v0 and config
 

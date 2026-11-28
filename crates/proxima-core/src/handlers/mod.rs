@@ -1,0 +1,67 @@
+//! Smithay protocol handlers, one module per protocol.
+//!
+//! In Smithay, each Wayland protocol comes as a pair: a `*State` object that
+//! advertises the protocol to clients as a *global* (see [`Proxima::new`]), and
+//! a `*Handler` trait that we implement on [`Proxima`] to react to client
+//! requests.
+//!
+//! The [`delegate_dispatch2!`](smithay::delegate_dispatch2) call at the bottom
+//! wires all of them up at once: it tells wayland-server "for every protocol
+//! object, let Smithay's code decode the request, and let it call our handler
+//! traits". (Older Smithay versions needed one `delegate_*!` macro per
+//! protocol.)
+//!
+//! [`Proxima::new`]: crate::Proxima::new
+
+mod compositor;
+mod data_device;
+mod xdg_shell;
+
+use smithay::{
+    input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    wayland::{
+        output::OutputHandler, pointer_constraints::PointerConstraintsHandler,
+        selection::data_device::set_data_device_focus,
+    },
+};
+
+use crate::Proxima;
+
+/// `wl_seat`: keyboard and pointer.
+impl SeatHandler for Proxima {
+    // Smithay's seat is generic over "what can have focus". In M1 that is just
+    // a surface. When layer-shell (M6) and X11 windows (M5) arrive, these
+    // become enums (DESIGN.md section 4, "Input").
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Proxima> {
+        &mut self.seat_state
+    }
+
+    /// A client set the cursor: its own surface, a named shape, or hidden.
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+        self.queue_redraw();
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        // M3 emits `Event::FocusChanged` here.
+        tracing::debug!(?focused, "keyboard focus changed");
+        // Only the focused client may read the clipboard.
+        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client);
+    }
+}
+
+/// Pointer constraints (locking/confining the pointer, for games) are
+/// post-MVP, but Smithay's `wl_pointer` code needs this trait. The default
+/// methods ignore every constraint.
+impl PointerConstraintsHandler for Proxima {}
+
+/// `wl_output`: nothing to customize; Smithay answers all requests.
+impl OutputHandler for Proxima {}
+
+smithay::delegate_dispatch2!(Proxima);

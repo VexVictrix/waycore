@@ -1,0 +1,10 @@
+[package]
+name = "proximactl"
+description = "Command-line client for the Proxima IPC socket."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

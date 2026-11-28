@@ -1,0 +1,15 @@
+[package]
+name = "proxima"
+description = "A modular, permissive Wayland compositor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+proxima-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+proxima-config.workspace = true

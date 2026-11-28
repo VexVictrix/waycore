@@ -1,0 +1,190 @@
+//! The winit backend: Proxima as a window inside your current desktop.
+//!
+//! [winit](https://docs.rs/winit) is a cross-platform window library. Smithay
+//! uses it to open a window on the *host* compositor (or X server) and gives
+//! us an OpenGL ES renderer that draws into that window. To clients, the
+//! window looks like one monitor.
+//!
+//! Key pieces:
+//! - [`GlesRenderer`]: Smithay's OpenGL ES renderer. It composites client
+//!   buffers into the window.
+//! - [`Output`]: Smithay's model of a monitor (size, refresh rate, position).
+//!   Here it stands for the winit window, and is advertised to clients as a
+//!   `wl_output` global.
+//! - [`OutputDamageTracker`]: remembers what was drawn last frame and redraws
+//!   only the parts that changed ("damage").
+//!
+//! Frame scheduling: we draw only when something changed
+//! ([`Proxima::queue_redraw`]). winit then delivers a `Redraw` event, paced
+//! by the host compositor's frame callbacks, so we never draw faster than the
+//! host's refresh rate.
+
+use anyhow::Context as _;
+use smithay::{
+    backend::{
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
+        winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
+    },
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::calloop::EventLoop,
+    utils::{Scale, Transform},
+};
+
+use crate::{
+    Proxima,
+    backend::Backend,
+    render::{CLEAR_COLOR, cursor_elements},
+};
+
+/// Refresh rate we report for the window, in millihertz (60 Hz).
+const REFRESH_MHZ: i32 = 60_000;
+
+/// Everything the winit backend owns.
+pub struct WinitData {
+    pub backend: WinitGraphicsBackend<GlesRenderer>,
+    pub output: Output,
+    damage_tracker: OutputDamageTracker,
+    /// False until the first frame is on screen (see [`try_render`]).
+    presented_once: bool,
+}
+
+/// Opens the window. Register its events afterwards with [`register`].
+pub fn init() -> anyhow::Result<(WinitData, WinitEventLoop)> {
+    let (backend, winit_loop) = winit::init::<GlesRenderer>()
+        .map_err(|err| anyhow::anyhow!("failed to open the winit window: {err}"))?;
+
+    let mode = Mode {
+        size: backend.window_size(),
+        refresh: REFRESH_MHZ,
+    };
+    let output = Output::new(
+        "winit".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(), // physical size in mm; unknown for a window
+            subpixel: Subpixel::Unknown,
+            make: "Proxima".into(),
+            model: "Winit".into(),
+            serial_number: "Unknown".into(),
+        },
+    );
+    // OpenGL's origin is bottom-left, the window's is top-left, so the image
+    // must be flipped. Smithay expresses that as the output's transform.
+    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    output.set_preferred(mode);
+
+    // We draw the cursor ourselves (see `cursor.rs`), so hide the host's.
+    backend.window().set_cursor_visible(false);
+
+    let damage_tracker = OutputDamageTracker::from_output(&output);
+    tracing::info!(size = ?mode.size, "winit window opened");
+
+    let data = WinitData {
+        backend,
+        output,
+        damage_tracker,
+        presented_once: false,
+    };
+    Ok((data, winit_loop))
+}
+
+/// Feeds the window's events (resize, input, redraw, close) into the event loop.
+pub fn register(
+    event_loop: &mut EventLoop<'static, Proxima>,
+    winit_loop: WinitEventLoop,
+) -> anyhow::Result<()> {
+    event_loop
+        .handle()
+        .insert_source(winit_loop, |event, _, state| match event {
+            WinitEvent::Resized { size, .. } => {
+                let Backend::Winit(data) = &mut state.backend;
+                let mode = Mode {
+                    size,
+                    refresh: REFRESH_MHZ,
+                };
+                data.output.change_current_state(Some(mode), None, None, None);
+                data.output.set_preferred(mode);
+                state.queue_redraw();
+            }
+            WinitEvent::Redraw => render(state),
+            WinitEvent::Input(event) => state.process_input_event(event),
+            WinitEvent::CloseRequested => state.quit(),
+            WinitEvent::Focus(_) => {}
+        })
+        .map_err(|err| anyhow::anyhow!("failed to register the winit event source: {err}"))?;
+    Ok(())
+}
+
+/// Draws one frame and sends frame callbacks.
+fn render(state: &mut Proxima) {
+    if let Err(err) = try_render(state) {
+        tracing::error!(?err, "failed to render a frame");
+    }
+    let Backend::Winit(data) = &state.backend;
+    let output = data.output.clone();
+    // Even when nothing changed on screen, clients waiting for a frame
+    // callback must get one, or they would stop drawing.
+    state.send_frame_callbacks(&output);
+}
+
+fn try_render(state: &mut Proxima) -> anyhow::Result<()> {
+    // Split the state into the separate fields we need, so the borrow checker
+    // can see they don't overlap.
+    let Proxima {
+        backend,
+        space,
+        seat,
+        cursor,
+        cursor_status,
+        start_time,
+        ..
+    } = state;
+    let Backend::Winit(data) = backend;
+
+    // Buffer age: how many frames old the back buffer's contents are. Lets the
+    // damage tracker skip pixels that are still correct. 0 means "unknown,
+    // redraw everything". Before the first frame the EGL surface has never been
+    // drawn to and some drivers (NVIDIA) report an error if we ask, so we don't.
+    let age = if data.presented_once {
+        data.backend.buffer_age().unwrap_or(0)
+    } else {
+        0
+    };
+    let scale = Scale::from(data.output.current_scale().fractional_scale());
+    let pointer_location = seat.get_pointer().map(|p| p.current_location());
+
+    let damage = {
+        let (renderer, mut framebuffer) = data.backend.bind().context("failed to bind the window buffer")?;
+        let cursor = cursor_elements(
+            renderer,
+            cursor_status,
+            cursor,
+            pointer_location,
+            start_time.elapsed(),
+            scale,
+        );
+        let result = smithay::desktop::space::render_output(
+            &data.output,
+            renderer,
+            &mut framebuffer,
+            1.0,
+            age,
+            [&*space],
+            &cursor,
+            &mut data.damage_tracker,
+            CLEAR_COLOR,
+        )
+        .context("failed to render the output")?;
+        result.damage.cloned()
+    };
+
+    // Only swap buffers when something changed. `None` damage means the frame
+    // is identical to the last one.
+    if let Some(damage) = damage {
+        data.backend
+            .submit(Some(&damage))
+            .context("failed to present the frame")?;
+        data.presented_once = true;
+        tracing::trace!(age, rects = damage.len(), "frame presented");
+    }
+    Ok(())
+}

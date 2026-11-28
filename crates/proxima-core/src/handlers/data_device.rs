@@ -1,0 +1,65 @@
+//! `wl_data_device_manager`: clipboard and drag-and-drop.
+//!
+//! Copy/paste on Wayland never passes the data through the compositor's
+//! memory. The copying app offers a list of formats (MIME types); when another
+//! app pastes, the compositor connects the two with a pipe and the data flows
+//! directly between them. Smithay does that plumbing; we only decide who has
+//! clipboard focus (the window with keyboard focus, see `SeatHandler`).
+
+use smithay::{
+    input::{
+        Seat,
+        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        pointer::Focus,
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::Serial,
+    wayland::selection::{
+        SelectionHandler,
+        data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
+    },
+};
+
+use crate::Proxima;
+
+impl SelectionHandler for Proxima {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Proxima {
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
+    }
+}
+
+impl DndGrabHandler for Proxima {}
+
+impl WaylandDndGrabHandler for Proxima {
+    /// A client started dragging something (a file, some text).
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                // Like a move grab, a drag takes over the pointer until release.
+                let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            // No touch input yet.
+            GrabType::Touch => source.cancel(),
+        }
+    }
+}

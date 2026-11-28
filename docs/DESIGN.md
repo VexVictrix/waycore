@@ -1,0 +1,618 @@
+# Proxima — Design Document & Implementation Plan
+
+Nov 27, 2026 · Jaden Martin
+
+> Exported from the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk), which has the diagrams. If the two disagree, update this file.
+
+Proxima is a modular, permissive Wayland compositor written in Rust on Smithay. Its core stays small; the shell, window management and decorations are plugins on a public API. The MVP boots into a terminal (gnome-terminal) inside a working D-Bus session, from which any other app can be launched.
+
+## 1. Wayland primer
+
+On Wayland, the compositor *is* the display server: it owns the screen, owns the input devices, and decides where every window goes. Under X11 those were three separate programs (X server, window manager, compositor); Proxima will be all three in one process.
+
+### Who talks to whom
+
+- **Apps (clients)** never touch the screen. They draw their own pixels into a buffer and hand it to the compositor.
+- **The compositor** combines ("composites") all client buffers into one image per monitor and sends it to the GPU for display. It also reads keyboard and mouse input and forwards each event to the one client that should receive it.
+- **The kernel** provides the hardware: DRM/KMS for display output, evdev for input devices. The compositor uses libraries on top of these (libinput for input, GBM/EGL for GPU buffers, libseat or logind for permission to use the devices).
+
+### The protocol, in five ideas
+
+1. **Socket.** The compositor listens on a Unix socket, usually `$XDG_RUNTIME_DIR/wayland-1`. Clients find it through the `WAYLAND_DISPLAY` environment variable.
+2. **Objects, requests, events.** Everything is an object with an interface (`wl_surface`, `xdg_toplevel`, `wl_pointer`). Clients send *requests* to objects ("attach this buffer"); the compositor sends *events* back ("the pointer entered you at 10,20"). Interfaces are defined in XML files; Smithay generates Rust types from them.
+3. **Globals.** On connect, the client asks `wl_registry` what the compositor supports. Each supported protocol is advertised as a *global*. If Proxima doesn't advertise a protocol, apps simply can't use that feature — this is the main lever for "permissive vs locked down".
+4. **Surfaces, buffers, commit.** A `wl_surface` is a rectangle of pixels with no meaning yet. The client attaches a buffer (shared memory via `wl_shm`, or a GPU buffer via `linux-dmabuf`), marks damage, then calls `commit`. State is double-buffered: nothing changes until commit, so frames are never half-drawn.
+5. **Roles.** A surface becomes something by getting a role: an app window (`xdg_toplevel`), a menu (`xdg_popup`), a child piece (`wl_subsurface`), a cursor, or a panel (`zwlr_layer_surface_v1`). Window management is mostly reacting to roles.
+
+### One frame, start to finish
+
+1. The client draws into a buffer, attaches it to its surface and commits.
+2. Proxima's Smithay handlers record the new state; the surface is marked damaged.
+3. When the monitor is ready for a new frame (vblank), Proxima renders all visible surfaces with OpenGL ES into a GPU buffer.
+4. That buffer is handed to KMS with a *page flip*; the monitor shows it at the next refresh.
+5. Proxima sends a `wl_surface.frame` callback so the client knows it may draw the next frame. This throttles apps to the refresh rate.
+
+Input runs the other way: kernel evdev → libinput → Proxima decides focus → `wl_keyboard` / `wl_pointer` events to one client. Clients cannot see or inject input into each other unless the compositor offers a protocol that allows it — Wayland's security model lives entirely in the compositor's choices.
+
+*Diagram: frame and input pipeline · one compositor between apps and hardware. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
+
+Everything an app shows passes through Proxima on the way down; everything you type passes through Proxima on the way up.
+
+## 2. Goals, non-goals, principles
+
+The MVP is done when Proxima, started from a login manager or a TTY, opens gnome-terminal and every app launched from that terminal works: native Wayland apps, GTK/Qt apps that need D-Bus, and (stretch) X11 apps through XWayland.
+
+### MVP goals
+
+- Run nested in a window (for development) and on real hardware (DRM/KMS, multiple monitors).
+- A working D-Bus session so gnome-terminal, Nautilus, Firefox and Settings-style apps launch.
+- Floating windows with focus, move, resize, close, and basic server-side decorations.
+- Keybindings (launch terminal, close window, quit) from a config file.
+- A first, internal plugin API that the built-in window manager, decorations and keybinds already use.
+- An IPC socket that exposes the same commands to external scripts.
+
+### Non-goals for the MVP
+
+- Animations, blur, rounded corners, effects.
+- Tiling layouts (they arrive later as plugins).
+- A stable, versioned plugin ABI or third-party plugin loading (v0 is internal; see section 5).
+- Screen sharing, HDR, VRR, fractional scaling, touch and tablet input.
+
+### Design principles
+
+1. **Mechanism in the core, policy in plugins.** The core knows *how* to place a window; a plugin decides *where*. Every built-in behaviour ships as a plugin using the public API, so the API is never second-class.
+2. **Everything is a command.** Keybindings, IPC, D-Bus, and plugins all trigger the same `Command` enum. One feature added to the enum is instantly scriptable from every entry point.
+3. **Permissive by default.** Proxima advertises powerful protocols (layer-shell, screencopy, foreign-toplevel, virtual keyboard/pointer, data-control) to all clients, so third-party tools like Waybar, grim, wl-clipboard and wtype just work. A permissions plugin can tighten this later.
+4. **Nothing crashes the session.** A failing plugin is disabled and logged, never fatal. A misbehaving client is disconnected, never fatal.
+5. **Lean on Smithay.** Use Smithay's helpers (`desktop::Space`, `Window`, `PopupManager`, damage tracking) instead of re-writing them; diverge only where plugins need a hook.
+
+## 3. Architecture at a glance
+
+Proxima is one single-threaded process with four layers: backends talk to hardware, the core speaks Wayland and owns all state, the plugin host decides policy, and API surfaces expose the same commands to the outside.
+
+- **Backends** — `winit` runs Proxima as a window inside your current desktop (fast iteration, no reboot). `udev` runs it on real hardware: DRM/KMS for monitors, libinput for devices, libseat for permission.
+- **Core** — the calloop event loop, the `Proxima` state struct, Smithay protocol handlers, the window model, input routing and rendering. The core never decides *where* a window goes or *what* a key does; it asks the plugin host.
+- **Plugin host** — holds *role slots* (exactly one window manager, one decorator) and any number of *observers* and *input filters*. Plugins see windows as stable `WindowId`s and change the world only by issuing `Command`s.
+- **API surfaces** — the IPC socket (`proximactl`, scripts), a D-Bus service, and Wayland protocols for shell clients (bars, docks, launchers, wallpapers). All three map onto the same `Command` and `Event` types the plugins use.
+
+*Diagram: Proxima architecture · API surfaces, core, plugin host, backends. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
+
+Outside callers reach the core through three API surfaces; the core consults the plugin host for every policy decision and drives hardware through a backend.
+
+## 4. Core compositor internals
+
+The core follows the pattern Smithay's own sample compositor, anvil, uses: one state struct, one calloop event loop, and a set of Smithay "handler" traits implemented on that struct. Smithay's last crates.io release is 0.7.0 (24 June 2025); active compositors such as niri and COSMIC track the git `master` branch, and we should pin a git revision too (open decision 4).
+
+### How Smithay is organized
+
+Smithay is a toolkit, not a framework. For each protocol it gives you a `*State` object that creates the global and a `*Handler` trait you implement to react to client requests. A `delegate_*!` macro wires the generated protocol dispatch to your handler. Example: `CompositorState` + `impl CompositorHandler for Proxima` + `delegate_compositor!(Proxima)`.
+
+Cargo features select the pieces: `wayland_frontend` (protocol server), `desktop` (`Space`, `Window`, `PopupManager`), `backend_winit`, `backend_drm`, `backend_gbm`, `backend_libinput`, `backend_udev`, `backend_session_libseat`, `renderer_gl` and `xwayland`. System libraries needed: libwayland, libxkbcommon, libudev, libinput, libgbm, libseat, libEGL, libpixman, libdisplay-info, and Xwayland.
+
+### The event loop
+
+A compositor is a reactor: it sleeps until a file descriptor is ready, handles it, renders if something changed, and sleeps again. Smithay uses **calloop**, where every event source (the Wayland socket, each client connection, libinput, DRM vblank events, timers, the IPC socket) is registered with a callback that receives `&mut Proxima`. Because everything runs on one thread with exclusive access to the state, there are no locks.
+
+```rust
+fn main() -> anyhow::Result<()> {
+    let mut event_loop: EventLoop<'static, Proxima> = EventLoop::try_new()?;
+    let display: Display<Proxima> = Display::new()?;
+    let mut state = Proxima::new(&mut event_loop, display)?; // creates all globals
+
+    backend::init(&mut event_loop, &mut state)?;  // winit or udev, chosen at startup
+    session::export_environment(&state)?;         // WAYLAND_DISPLAY -> D-Bus + systemd (section 8)
+    state.run_autostart();                        // spawns the terminal
+
+    event_loop.run(None, &mut state, |state| {
+        state.plugins.flush_events(state);        // deliver queued events to plugins
+        state.apply_pending_commands();           // commands plugins/IPC issued
+        state.space.refresh();
+        state.popups.cleanup();
+        let _ = state.display_handle.flush_clients(); // send buffered events to clients
+    })?;
+    Ok(())
+}
+```
+
+The Wayland socket is a `ListeningSocketSource::new_auto()` (picks the first free `wayland-N`). Each accepted connection is inserted with `display_handle.insert_client(stream, Arc::new(ClientState::default()))`. The `Display` itself is registered as a `Generic` fd source whose callback calls `display.dispatch_clients(state)`, which runs our handler methods.
+
+### The state struct
+
+```rust
+pub struct Proxima {
+    pub display_handle: DisplayHandle,
+    pub loop_handle: LoopHandle<'static, Proxima>,
+    pub loop_signal: LoopSignal,          // used by Command::Quit
+
+    // One Smithay state object per advertised global
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<Proxima>,
+    pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub xdg_activation_state: XdgActivationState,
+
+    // Desktop model
+    pub seat: Seat<Proxima>,
+    pub space: Space<Window>,             // windows placed in one global coordinate plane
+    pub popups: PopupManager,
+    pub windows: WindowRegistry,          // WindowId -> metadata the API exposes
+
+    // Proxima-specific
+    pub backend: Backend,                 // enum { Winit(WinitData), Udev(UdevData) }
+    pub plugins: PluginHost,
+    pub commands: VecDeque<Command>,
+    pub config: Config,
+}
+```
+
+### Handlers the MVP implements
+
+| Handler trait | Called when | What Proxima does |
+| --- | --- | --- |
+| `CompositorHandler` | a surface commits | import the buffer (`on_commit_buffer_handler`), map new windows, handle popup and layer commits |
+| `XdgShellHandler` | a window or popup is created, asks to move/resize/maximize | create `Window`, ask the WM plugin for a placement, send the first `configure` |
+| `ShmHandler`, `BufferHandler`, `DmabufHandler` | clients share buffers | accept shm pools; validate dmabufs against the renderer |
+| `SeatHandler` | focus or cursor image changes | track cursor surface; tell plugins about focus changes |
+| `SelectionHandler`, `DataDeviceHandler`, `PrimarySelectionHandler` | copy, paste, drag-and-drop | mostly Smithay defaults |
+| `OutputHandler` | a client binds `wl_output` | nothing special |
+| `XdgDecorationHandler` | a client asks for client- or server-side decorations | ask the decorator plugin (section 7) |
+| `XdgActivationHandler` | an app hands focus to a window it opened | validate token, focus the new window |
+| `WlrLayerShellHandler` | a bar or wallpaper appears | place it on its output's layer map, recompute usable area |
+
+### Windows and coordinates
+
+Smithay's `Space<Window>` stores every mapped window at a position in one global "logical" coordinate plane; each monitor (`Output`) is also mapped into that plane. `space.element_under(point)` does hit-testing; `space.map_element(window, loc, activate)` places a window. Proxima wraps this in a `WindowRegistry` that assigns each window a stable `WindowId(u64)` plus metadata (app\_id, title, decoration mode, owning plugin data). Plugins and IPC only ever see `WindowId`s, never Smithay types, so the public API stays stable when Smithay changes.
+
+**Configure handshake.** A client never resizes itself. The compositor sends `xdg_toplevel.configure(width, height, states)` (states: activated, maximized, fullscreen, resizing, tiled…), the client redraws at that size, acks, and commits. Until that commit lands, the old size is on screen. Window managers must expect this lag.
+
+### Input
+
+libinput (or winit, when nested) produces `InputEvent`s that go to one function, `process_input_event`:
+
+1. **Keyboard.** `keyboard.input(state, keycode, key_state, serial, time, |state, mods, keysym| …)`. The closure is a filter: it runs plugin input filters and keybindings first and returns `FilterResult::Intercept(action)` to swallow the key or `Forward` to pass it to the focused client. Keymaps come from xkbcommon via `seat.add_keyboard(xkb_config, repeat_delay, repeat_rate)`.
+2. **Pointer motion.** Update the cursor position, clamp to outputs, find the surface under it (`space.element_under` + `window.surface_under`), then `pointer.motion(…)` and `pointer.frame(…)`. If the point is on a decoration, the core handles it instead of the client.
+3. **Buttons.** Click-to-focus: set keyboard focus and raise the window, then forward the button. Moves and resizes are *grabs*: objects implementing `PointerGrab` (`MoveSurfaceGrab`, `ResizeSurfaceGrab`) that temporarily receive all pointer events until the button is released. They start from a client request (`xdg_toplevel.move`), a decoration click, or Mod+drag (Mod is Super on hardware, Alt when nested; see M1).
+
+Focus targets are enums (`KeyboardFocusTarget`, `PointerFocusTarget`) over Window, LayerSurface, Popup and (later) X11 surface, because Smithay's seat is generic over the focus type.
+
+### Rendering
+
+Once per vblank per output, Proxima collects *render elements* in back-to-front order, lets Smithay compute which pixels changed (damage), and draws only those with the GLES renderer:
+
+1. Layer-shell `background` and `bottom` surfaces
+2. Windows from the `Space`, each with its decoration elements behind or around it
+3. Layer-shell `top` and `overlay` surfaces
+4. The cursor (client cursor surface, or a themed xcursor image)
+
+A `render_elements!` macro defines one `ProximaRenderElement` enum over the element types (surfaces, solid colours, textures for decorations and cursor). Nested, `OutputDamageTracker` renders into the winit window. On hardware, `DrmCompositor` does the same into GBM buffers and can put the cursor or a fullscreen window directly on a hardware plane. After rendering, Proxima calls `send_frame` on each visible surface so clients draw their next frame.
+
+### Backends
+
+- **winit (development).** `winit::init::<GlesRenderer>()` returns a window plus renderer; input arrives as winit events. One fake output matches the window size.
+- **udev (hardware).** `LibSeatSession::new()` obtains device access from logind or seatd. `UdevBackend` enumerates GPUs and watches hot-plug. Per GPU: open via the session, create `DrmDevice`, `GbmDevice`, an EGL display, a `GlesRenderer`, and per connected monitor a `DrmCompositor` on a free CRTC. Input: `Libinput::new_with_udev(LibinputSessionInterface::from(session))` + `udev_assign_seat`, wrapped in `LibinputInputBackend`. Session pause/activate events handle VT switching (Ctrl+Alt+F2).
+- **Reference code.** anvil (full-featured) and smallvil (minimal) in the Smithay repo are the best study material; read smallvil first.
+
+## 5. Plugin system
+
+Recommendation: three tiers that share one API. The MVP ships tier 1 (compiled-in Rust plugins) and tier 3 (IPC + Wayland shell clients); tier 2 (sandboxed WebAssembly plugins loaded at runtime) follows once the API has settled.
+
+### Options considered
+
+| Approach | How it works | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Compiled-in Rust traits | Plugins are crates linked into the binary, enabled in config | Zero overhead, full type safety, easy to debug | Adding a plugin means rebuilding Proxima |
+| Rust dynamic libraries (`libloading`, `abi_stable`) | `.so` files loaded at runtime | Native speed | Rust has no stable ABI: plugins must match the exact compiler and crate versions; one panic or segfault kills the session |
+| WebAssembly components (`wasmtime` + WIT) | `.wasm` files run in a sandbox; the API is defined in a WIT interface file | Crash- and memory-isolated, hot-reloadable, stable ABI, any language (Rust, C, Zig, Go, JS) | Calls cost microseconds, not nanoseconds; plugins can't touch the GPU directly |
+| Embedded scripting (Lua via `mlua`, or Rhai) | Scripts call bound functions, AwesomeWM-style | Very approachable config-as-code | Another language to bind and document; weaker typing; slow for heavy logic |
+| External process over IPC | A daemon talks JSON over a Unix socket (like sway/Hyprland IPC) | Total isolation, any language, survives compositor restarts | Round-trip latency: fine for reacting to events, too slow for per-frame or per-key decisions |
+| Wayland clients with extra protocols | Bars, docks, launchers are normal apps using layer-shell and friends | The standard Wayland way; reuses existing tools (Waybar, fuzzel, swaybg, mako) | Only for things that are themselves surfaces |
+
+### The tiers
+
+1. **Tier 1 — in-process Rust (MVP).** A `Plugin` trait plus role traits (`WindowManager`, `Decorator`, `InputFilter`). Built-ins live in `crates/plugins/*` and are selected in config. This is where the API is designed and dog-fooded.
+2. **Tier 2 — WASM components (post-MVP).** The same API, written once as WIT, hosted by `wasmtime`. Plugins load from `~/.config/proxima/plugins/*.wasm`, run with fuel/epoch limits so a hung plugin is interrupted, and are disabled on a trap instead of crashing the session. This is how third parties write window managers and decorations without rebuilding Proxima.
+3. **Tier 3 — out-of-process.** The *shell* (panels, docks, launchers, wallpaper, notifications, lock screen) is made of ordinary Wayland clients using layer-shell, foreign-toplevel and workspace protocols. Scripts and daemons use the IPC socket or D-Bus. Nothing here can stall a frame.
+
+**Why the shell is not an in-process plugin.** A shell draws lots of UI (text, icons, menus). Writing that inside the compositor means re-inventing a toolkit. As a separate client it can use GTK4 (`gtk4-layer-shell`), Qt, or Rust (`smithay-client-toolkit`, iced), and a crash only restarts the bar. Proxima's job is to give such clients more power than other compositors do, via extra protocols (section 9) and a Proxima-specific protocol for anything missing.
+
+**What plugins must never do.** Block. Every hook runs on the compositor thread inside the frame budget (16.6 ms at 60 Hz, 6.9 ms at 144 Hz). Hooks get a time budget; slow work goes to `Context::spawn_task` or an external process.
+
+## 6. Plugin API surface
+
+The API has four verbs: plugins **observe** events, **answer** hooks, **issue** commands and **query** read-only state. Every entry point (plugins, keybindings, IPC, D-Bus) speaks the same `Event` and `Command` types, so a feature exposed once is exposed everywhere.
+
+### Roles and observers
+
+- **Role slots** are exclusive: exactly one `WindowManager` and one `Decorator` are active at a time. Swapping the WM is a config change (or, later, a hot reload).
+- **Observers** are unlimited: they receive events and may issue commands (an auto-tiler for one app, a logger, a "focus follows mouse" helper).
+- **Input filters** run in configured priority order on every key and button; the first to return `Flow::Consume` swallows the event.
+
+### Core traits (tier 1, Rust)
+
+```rust
+pub trait Plugin: 'static {
+    fn info(&self) -> PluginInfo;  // name, version, API version, roles requested
+    fn init(&mut self, cx: &mut Context) -> Result<(), PluginError> { Ok(()) }
+    fn on_event(&mut self, cx: &mut Context, event: &Event) {}
+    fn shutdown(&mut self, cx: &mut Context) {}
+}
+
+pub trait WindowManager: Plugin {
+    /// A new toplevel wants to appear. Decide where and how big.
+    fn place(&mut self, cx: &mut Context, win: &WindowInfo) -> Placement;
+    /// Outputs, usable area or the window set changed. Return the full layout.
+    fn arrange(&mut self, cx: &mut Context, output: OutputId) -> Vec<(WindowId, Rect)>;
+    /// A client asked to move/resize/maximize/fullscreen/minimize itself.
+    fn on_request(&mut self, cx: &mut Context, req: &WindowRequest) -> RequestReply;
+}
+
+pub trait Decorator: Plugin {
+    fn mode(&mut self, win: &WindowInfo, client_pref: Option<DecoMode>) -> DecoMode;
+    fn layout(&mut self, win: &WindowInfo) -> DecoLayout;   // insets + hit regions
+    fn draw(&mut self, win: &WindowInfo, canvas: &mut Canvas); // primitives, see section 7
+}
+
+pub trait InputFilter: Plugin {
+    fn on_key(&mut self, cx: &mut Context, key: &KeyEvent) -> Flow;          // Pass | Consume
+    fn on_pointer(&mut self, cx: &mut Context, ev: &PointerEvent) -> Flow;
+}
+```
+
+`Context` is the plugin's handle to the compositor: `cx.windows()`, `cx.window(id)`, `cx.outputs()`, `cx.focused()`, `cx.cursor_position()`, `cx.run(Command)`, `cx.timer(duration, token)`, `cx.config::<T>()` (the plugin's own config table, deserialized with serde), and `cx.log`. Plugins never hold references into compositor state; they get snapshots (`WindowInfo`) and ids.
+
+### Events (observable)
+
+| Group | Events |
+| --- | --- |
+| Windows | `WindowOpened`, `WindowClosed`, `WindowTitleChanged`, `WindowAppIdChanged`, `WindowGeometryChanged`, `WindowStateChanged` (maximized, fullscreen, minimized), `WindowUrgent` |
+| Focus | `FocusChanged { old, new }` |
+| Outputs | `OutputAdded`, `OutputRemoved`, `OutputModeChanged`, `UsableAreaChanged` |
+| Input | `KeyPressed`, `KeyReleased`, `PointerButton`, `PointerMotion` (opt-in, high volume), `Gesture` (later) |
+| Session | `Startup`, `ConfigReloaded`, `ShutdownRequested`, `ClientConnected`, `ClientDisconnected` |
+| Layer shell | `LayerSurfaceMapped`, `LayerSurfaceUnmapped` |
+
+Events are queued as state changes and delivered once per event-loop iteration, after the change is complete, so a plugin never sees a half-updated world.
+
+### Commands (actionable)
+
+```rust
+pub enum Command {
+    Spawn { cmd: Vec<String>, env: Vec<(String, String)> },
+    Quit,
+    ReloadConfig,
+    Focus(WindowId),
+    Close(WindowId),
+    Kill(WindowId),
+    SetGeometry(WindowId, Rect),
+    Move(WindowId, Point),
+    Raise(WindowId),
+    SetState(WindowId, WindowStateChange),  // maximize, fullscreen, minimize, restore
+    BeginInteractiveMove(WindowId),
+    BeginInteractiveResize(WindowId, Edges),
+    SetOutputConfig(OutputId, OutputConfig), // mode, position, scale, transform
+    SetKeymap(XkbConfig),
+    BindKey { combo: KeyCombo, action: Box<Command> },
+    Plugin { target: String, method: String, payload: serde_json::Value }, // plugin-to-plugin
+}
+```
+
+Commands are validated and applied by the core in order. Invalid ones (closed window, unknown output) return an error to the caller instead of panicking.
+
+### External API (tier 3)
+
+- **IPC socket** at `$XDG_RUNTIME_DIR/proxima-$WAYLAND_DISPLAY.sock`, newline-delimited JSON. Requests: `{"command":{"spawn":{"cmd":["nautilus"]}}}`, `{"query":"windows"}`, `{"subscribe":["window_opened","focus_changed"]}`. A small `proximactl` CLI wraps it. Path is exported as `PROXIMA_SOCKET`.
+- **D-Bus service** `org.proxima.Compositor` on the session bus (via `zbus`): methods mirror commands, signals mirror events. Lets GNOME-style apps and scripts in any language integrate without a custom client. Post-MVP.
+- **Wayland protocols** for shell clients (section 9), plus a `proxima_shell_v1` protocol for privileged extras we add later.
+
+**Versioning.** The API crate (`proxima-plugin-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
+
+## 7. Window decorations
+
+Proxima draws server-side decorations (SSD) for every client that accepts them, using a `Decorator` plugin; clients that insist on drawing their own (CSD) are left alone. Decorations are compositor-drawn primitives, not a separate client.
+
+### CSD vs SSD, briefly
+
+- **Client-side (CSD):** the app draws its own title bar, shadows and buttons inside its buffer. GTK apps such as gnome-terminal and Nautilus do this with a headerbar regardless of what the compositor offers.
+- **Server-side (SSD):** the app draws only its content; the compositor draws the frame around it. Qt apps, foot, Alacritty, kitty and Firefox (with its title bar setting off) accept SSD.
+- **Negotiation** uses `xdg-decoration-unstable-v1`. A client creates a decoration object and may state a preferred mode; the compositor answers in the next `configure` with the mode it chose. A client that never creates the object is CSD by definition.
+
+### How a Decorator works
+
+1. **Mode.** `Decorator::mode()` gets the client's preference and returns `ServerSide` or `ClientSide`. The default plugin honours the client; a "force SSD" plugin could always say server-side (the client may still draw its own).
+2. **Layout.** `Decorator::layout()` returns `DecoLayout { insets, regions }`. Insets (e.g. top 30 px, sides 1 px) tell the core how much frame surrounds the window's content. Regions are hit-test rectangles with actions: `Move`, `Resize(Edges)`, `Close`, `Maximize`, `Minimize`, `Menu`, or `Custom(u32)` routed back to the plugin.
+3. **Draw.** `Decorator::draw()` fills a `Canvas` with primitives: filled rect, rounded rect, border, text (font, size, colour), icon (named or RGBA). The core turns them into render elements: solid colours become `SolidColorRenderElement`s; text and icons are rasterized once (`cosmic-text` for shaping + `tiny-skia`) into a cached texture. Redraw happens only when title, focus, size or theme change.
+4. **Input.** Pointer events landing on the frame never reach the client. The core checks regions first; `Move` and `Resize` start the same grabs as Super+drag, `Close` sends `xdg_toplevel.close`.
+
+**Escape hatch for tier-2 plugins.** A WASM decorator may skip primitives and return a whole RGBA bitmap per edge (drawn with `tiny-skia` inside the sandbox). Slower, but unlimited styling.
+
+**Geometry rules.** The window's *visual* size = content + insets. When a WM sets a window to 800×600, the core subtracts insets before sending `configure`, so the frame plus content fills exactly 800×600. Maximized and fullscreen windows hide the frame on request of the plugin.
+
+**MVP decorator (`deco-basic`).** A 28 px title bar in a theme colour, title text left-aligned, close/maximize/minimize buttons on the right, a 1 px border, focused vs unfocused colours from config.
+
+## 8. Session startup and D-Bus
+
+gnome-terminal works only if the D-Bus session bus knows Proxima's `WAYLAND_DISPLAY`. Proxima must push its environment into the bus's activation environment (and systemd's) before launching anything; this is the single most common reason gnome-terminal fails on new compositors.
+
+### What D-Bus is
+
+D-Bus is a message bus for local IPC. Programs connect to a bus daemon (dbus-daemon or dbus-broker), claim names like `org.gnome.Terminal`, and call each other's methods or listen for signals.
+
+- **System bus** (`/run/dbus/system_bus_socket`): system services such as NetworkManager, logind, UPower.
+- **Session bus** (one per login, address in `DBUS_SESSION_BUS_ADDRESS`, usually `unix:path=/run/user/1000/bus`): desktop apps, settings (dconf), accessibility (at-spi), portals, notifications.
+- **Activation**: calling a name nobody owns makes the bus start the service that provides it. On systemd systems the bus asks `systemd --user` to start a unit.
+
+### Why gnome-terminal is the hard case
+
+`gnome-terminal` is only a launcher. It asks the session bus for `org.gnome.Terminal`; the bus activates `gnome-terminal-server` through systemd. That server is a child of systemd, not of Proxima, so it does not inherit Proxima's environment. Without `WAYLAND_DISPLAY` it cannot find the compositor and exits ("Process org.gnome.Terminal exited with status 10"). Sway users hit this and fixed it with `dbus-update-activation-environment WAYLAND_DISPLAY` ([Guix bug 52031](https://issues.guix.gnu.org/52031)). Proxima does the equivalent itself.
+
+### Startup sequence
+
+1. **Launch.** A login manager (GDM, SDDM, greetd) starts Proxima from `/usr/share/wayland-sessions/proxima.desktop`, or you run it from a TTY. With systemd-logind, `XDG_RUNTIME_DIR` exists and the user's session bus is already running. On a TTY without one (non-systemd distros), launch via `dbus-run-session proxima`. Proxima checks for `DBUS_SESSION_BUS_ADDRESS` (or `$XDG_RUNTIME_DIR/bus`) and warns loudly if neither exists.
+2. **Seat and devices.** Open a libseat session; take DRM and input devices.
+3. **Socket.** Create `wayland-N`; set in Proxima's own environment: `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=Proxima`, `XDG_SESSION_DESKTOP=proxima`, `PROXIMA_SOCKET`; later `DISPLAY` when XWayland is up.
+4. **Export.** Call `org.freedesktop.DBus.UpdateActivationEnvironment` on the session bus and `org.freedesktop.systemd1.Manager.SetEnvironment` on the systemd user manager, both via `zbus` (no subprocesses). This is what `dbus-update-activation-environment --systemd …` does.
+5. **Session target (optional, systemd).** Start `proxima-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
+6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Proxima's environment directly.
+7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session.
+
+### Other session pieces apps expect
+
+- **xdg-desktop-portal** — file choosers, dark-mode setting, open-URI, screenshots; used by GTK4, Firefox and every Flatpak. Ship `/usr/share/xdg-desktop-portal/proxima-portals.conf` with `default=gtk`; the portal matches it against `XDG_CURRENT_DESKTOP=Proxima`. Screen-cast portals need screencopy (post-MVP).
+- **Accessibility bus (at-spi)** — apps start it on demand over D-Bus; nothing to do.
+- **Secrets (gnome-keyring) and polkit agent** — optional for MVP; recommended via autostart.
+- **XWayland** — Proxima starts Xwayland on demand (Smithay's `XWayland` + `X11Wm`), then exports `DISPLAY` the same way as step 4.
+
+### MVP acceptance test
+
+- [ ] Proxima starts from the login manager and opens gnome-terminal automatically
+- [ ] From that terminal, `nautilus`, `gnome-text-editor`, `firefox` and `gnome-calculator` open as windows
+- [ ] Running `gnome-terminal` again opens a second window (server reused over D-Bus)
+- [ ] Copy in one app, paste in another
+- [ ] A GTK file chooser opens (portal works)
+- [ ] Closing Proxima leaves no stale `WAYLAND_DISPLAY` in `systemctl --user show-environment`
+
+## 9. Protocol support
+
+The MVP needs about 15 protocols; most have ready-made Smithay helpers. Milestone numbers refer to section 10. Module paths are under `smithay::wayland::` unless noted; confirm names against the Smithay revision we pin.
+
+| Protocol | What it gives apps | Smithay helper | Milestone |
+| --- | --- | --- | --- |
+| `wl_compositor`, `wl_subcompositor` | Surfaces and sub-surfaces | `compositor` | M1 |
+| `wl_shm` | CPU-memory buffers | `shm` | M1 |
+| `xdg_wm_base` (xdg-shell) | Windows and popups | `shell::xdg` | M1 |
+| `wl_seat` | Keyboard and pointer | `smithay::input::Seat` | M1 |
+| `wl_output`, `xdg-output` | Monitor size, position, scale | `output` | M1 |
+| `wl_data_device_manager` | Clipboard, drag-and-drop | `selection::data_device` | M2 |
+| `zwp_primary_selection_v1` | Middle-click paste (off by default; primary\_selection = true in config enables it) | `selection::primary_selection` | M2 |
+| `zwp_linux_dmabuf_v1` | GPU buffers (GTK4, Firefox, games) | `dmabuf` | M2 |
+| `xdg_activation_v1` | Focus handoff when one app opens another | `xdg_activation` | M2 |
+| `wp_viewporter` | Scaled/cropped surfaces (video) | `viewporter` | M2 |
+| `zxdg_decoration_manager_v1` | Server-side decoration negotiation | `shell::xdg::decoration` | M3 |
+| XWayland | X11 apps | `smithay::xwayland` | M5 |
+| `zwlr_layer_shell_v1` | Bars, docks, wallpapers, launchers | `shell::wlr_layer` | M6 |
+| `wp_cursor_shape_v1` | Named cursors without cursor surfaces | `cursor_shape` | M6 |
+| `wp_presentation` | Frame timing for video players | `presentation` | M6 |
+| `ext-foreign-toplevel-list`, `wlr-foreign-toplevel-management` | Taskbars, window switchers | `foreign_toplevel_list` (ext); wlr variant custom | M6 |
+| `wlr-data-control` / `ext-data-control` | Clipboard managers, wl-clipboard | `selection::wlr_data_control` | M6 |
+| `wp_fractional_scale_v1` | Crisp HiDPI at 125%, 150% | `fractional_scale` | Post-MVP |
+| `text-input-v3`, `input-method-v2` | Input methods (CJK, emoji) | `text_input`, `input_method` | Post-MVP |
+| `pointer-constraints`, `relative-pointer` | Games, 3D apps | `pointer_constraints`, `relative_pointer` | Post-MVP |
+| `ext-session-lock` | Screen lockers (swaylock) | `session_lock` | Post-MVP |
+| `idle-inhibit`, `ext-idle-notify` | Video players stop screen blanking; idle daemons | `idle_inhibit`, `idle_notify` | Post-MVP |
+| `virtual-keyboard`, `wlr-virtual-pointer` | Automation (wtype, on-screen keyboards) | `virtual_keyboard`; pointer custom | Post-MVP |
+| `ext-image-copy-capture`, `wlr-screencopy` | Screenshots, screen sharing | check Smithay master; may be custom | Post-MVP |
+| `ext-workspace` | Workspace widgets in bars | custom | Post-MVP |
+
+**Permissive defaults.** Every global above is advertised to every client. A later `permissions` plugin can filter globals per client using Smithay's per-client global filters and `wp_security_context` (which Flatpak uses to tag sandboxed clients).
+
+## 10. Implementation plan
+
+Seven milestones take Proxima from an empty window to the MVP. Everything through M3 runs nested inside your current desktop, so you never need to reboot or switch VTs while learning; real hardware arrives at M4. Each milestone ends in a demo you can run.
+
+*Diagram: roadmap · 7 milestones, exit test per gate. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
+
+No dates yet: sizing depends on how much time you have each week, which we can add once M0 shows the pace.
+
+### M0 — Skeleton
+
+Exit: `cargo run` opens a window filled with a solid colour and quits on Escape.
+
+- [x] Cargo workspace with the crates from section 11; Smithay pinned to a git revision (`46643d2`, 2026-11-26). Later-milestone crates are empty stubs; `proximactl` is outside `default-members`, so use `--workspace` to build it
+- [x] `tracing` + `tracing-subscriber` logging, `RUST_LOG` filters
+- [x] calloop `EventLoop`, `Display`, `ListeningSocketSource`, `ClientState`
+- [x] winit backend: window, `GlesRenderer`, `OutputDamageTracker`, clear colour
+- [ ] Read smallvil end to end before writing M1
+
+### M1 — First windows
+
+Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Proxima, takes keyboard input, and can be moved with Super+drag.
+
+- [x] Globals: compositor, subcompositor, shm, xdg-shell, seat, output (+ xdg-output). Also `wl_data_device_manager` (clipboard, drag-and-drop), pulled forward from M2 because foot refuses to start without it
+- [x] `CompositorHandler::commit`: buffer import, initial configure, map on first commit
+- [x] `Space<Window>`; render windows and popups; send frame callbacks
+- [x] Keyboard (xkbcommon keymap from config) and pointer; click-to-focus; raise on focus
+- [x] `MoveSurfaceGrab`, `ResizeSurfaceGrab`; honour `xdg_toplevel.move/resize` requests. Also Mod+right-drag resizes from the nearest corner
+- [x] Client cursor surfaces + a default xcursor theme image
+- [x] Hard-coded keybinds: Mod+Enter spawns terminal, Mod+Q closes, Mod+Shift+E quits. They already go through `Command` (`proxima-plugin-api` has a first `WindowId` + `Command`)
+
+**Mod key.** Mod is Super on real hardware and Alt when nested (winit backend), as in niri: host desktops keep Super combos and Super+drag for themselves (GNOME moves its own windows with Super+drag). Escape no longer quits; it goes to clients.
+
+**Config (early slice).** `proxima-config` already loads `~/.config/proxima/config.toml` with `[programs] terminal` and `[input.keyboard]` (xkb layout, variant, options, repeat). A missing or invalid file falls back to defaults with a logged error. Live reload remains M3. `resources/default-config.toml` documents every option.
+
+### M2 — Session, D-Bus and real apps
+
+Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-editor launch; copy/paste works between them.
+
+- [ ] Environment setup and export over D-Bus and systemd with `zbus` (section 8)
+- [ ] `Command::Spawn` with proper process handling (setsid, reap children, inherit env)
+- [ ] Clipboard and drag-and-drop (`wl_data_device_manager` already landed in M1; verify copy/paste between apps here); primary selection (middle-click paste) behind a config option, off by default
+- [ ] linux-dmabuf (feedback from the renderer's formats), viewporter
+- [ ] xdg-activation: focus windows opened from the terminal
+- [ ] Popup positioning (xdg\_positioner constraints: flip/slide inside the output)
+- [ ] Test matrix: GTK3, GTK4, Qt6, Electron (VS Code), Firefox, Chromium (`--ozone-platform=wayland`)
+
+### M3 — Plugin API v0 and config
+
+Exit: the window manager, decorations and keybindings are built-in plugins selected in `config.toml`; swapping `wm = "floating"` for a toy `wm = "cascade"` changes placement without touching core code.
+
+- [ ] `proxima-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context`
+- [ ] `PluginHost`: role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin
+- [ ] Move existing logic into plugins: `wm-floating`, `keybinds`, `deco-basic`
+- [ ] xdg-decoration negotiation; decoration rendering and hit regions (section 7)
+- [ ] Config loading (serde) with live reload on file change (`notify` crate)
+- [ ] IPC socket + `proximactl` (spawn, list windows, focus, close, subscribe)
+
+### M4 — Real hardware
+
+Exit: choose "Proxima" in GDM/SDDM, log in, land in Proxima with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works.
+
+- [ ] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer`
+- [ ] `DrmCompositor` per connector; mode selection; hot-plug of monitors
+- [ ] libinput backend; seat assignment; touchpad settings (tap, natural scroll) from config
+- [ ] VT switching: pause/resume on session events
+- [ ] Output layout and scale from config; `SetOutputConfig` command
+- [ ] `proxima.desktop` session file; `proxima-session` wrapper script; systemd target
+- [ ] Crash safety net: panic hook restores the TTY and logs to `$XDG_STATE_HOME/proxima/`
+
+### M5 — XWayland
+
+Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plugin as Wayland windows.
+
+- [ ] Start Xwayland lazily on first X11 connection; export `DISPLAY`
+- [ ] `X11Wm` + `XwmHandler`: map, configure, focus, override-redirect menus
+- [ ] Unify `Window` (Wayland and X11) behind the `WindowId` registry
+- [ ] Clipboard bridging between X11 and Wayland
+
+### M6 — MVP polish and release
+
+Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) and no session crashes.
+
+- [ ] Layer shell: exclusive zones shrink the usable area; keyboard interactivity for launchers
+- [ ] cursor-shape, presentation-time, foreign-toplevel, data-control
+- [ ] Portal config file; sanity checks at startup with clear error messages
+- [ ] Packaging (AUR / Nix / Fedora COPR), README, default config with comments
+- [ ] Tag v0.1.0
+
+### After the MVP
+
+WASM plugin host (tier 2) and WIT API; D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so the Proxima shell can replace Waybar and fuzzel.
+
+## 11. Repository layout
+
+A Cargo workspace keeps the public API crate free of Smithay types, so plugins never break when Smithay changes.
+
+```
+proxima/
+├── Cargo.toml                 # workspace; smithay pinned by git rev
+├── proxima/                   # the binary: main.rs, CLI flags, backend selection
+├── crates/
+│   ├── proxima-core/          # Proxima state, Smithay handlers, input, rendering, WindowRegistry
+│   │   ├── src/backend/       # winit.rs, udev.rs
+│   │   ├── src/handlers/      # one file per protocol: compositor.rs, xdg_shell.rs, ...
+│   │   ├── src/input.rs       # process_input_event, keybindings, Mod key
+│   │   ├── src/grabs/         # MoveSurfaceGrab, ResizeSurfaceGrab
+│   │   ├── src/commands.rs    # apply Commands, focus, spawn
+│   │   ├── src/cursor.rs      # xcursor theme image
+│   │   ├── src/render.rs      # render_elements!, per-output render
+│   │   ├── src/session.rs     # env export, D-Bus/systemd via zbus, autostart
+│   │   └── src/xwayland.rs    # (M5)
+│   ├── proxima-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
+│   ├── proxima-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
+│   ├── proxima-ipc/           # socket server, JSON schema, shared with proximactl
+│   └── proxima-config/        # serde config types, file watching
+├── plugins/
+│   ├── wm-floating/
+│   ├── deco-basic/
+│   └── keybinds/
+├── proximactl/                # CLI client for the IPC socket
+├── protocols/                 # proxima-shell-v1.xml (later)
+├── wit/                       # proxima.wit for WASM plugins (later)
+├── resources/
+│   ├── proxima.desktop        # -> /usr/share/wayland-sessions/
+│   ├── proxima-session        # wrapper script
+│   ├── proxima-session.target # systemd user target
+│   ├── proxima-portals.conf   # -> /usr/share/xdg-desktop-portal/
+│   └── default-config.toml
+└── docs/
+```
+
+**Key dependencies:** `smithay` (git), `calloop`, `zbus`, `serde` + `toml`, `notify`, `tracing`, `anyhow`/`thiserror`, `xkbcommon`, `cosmic-text` + `tiny-skia` (decoration text), later `wasmtime`.
+
+## 12. Decisions
+
+All ten are decided. The table records each choice and what it changes in the plan; the list under it keeps the original options next to your comments.
+
+| # | Decision | Chosen | What it changes |
+| --- | --- | --- | --- |
+| 1 | Smithay dependency | Pinned git revision of `master` | M0 pins a rev in the workspace `Cargo.toml`; bump deliberately |
+| 2 | Config format | TOML | `proxima-config` uses `serde` + `toml`; no embedded scripting language anywhere |
+| 3 | License | MIT / Apache-2.0 dual | Ship `LICENSE-MIT` and `LICENSE-APACHE`; plugins may use any license |
+| 4 | Default window management | Floating | `wm-floating` is the default WM plugin; tiling comes later as a plugin |
+| 5 | XWayland in the MVP | Yes | Stays in M5 |
+| 6 | Tier-2 plugin runtime | WASM components | `wasmtime` + WIT after the MVP; Lua is out |
+| 7 | Shell | Your own shell on Purple (winit, vello, wgpu) | Proxima provides layer-shell, foreign-toplevel and later `proxima_shell_v1`. winit can't create layer surfaces, so Purple needs a second window backend built on `smithay-client-toolkit` that creates a `zwlr_layer_surface_v1` and gives wgpu its `wl_surface` as a raw window handle. Waybar and fuzzel are used only for testing until then |
+| 8 | Permission model | Fully open | Every global goes to every client; filtering hooks stay in the design for later |
+| 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. wgpu becomes a post-MVP research track (below) |
+| 10 | Init systems | Both systemd and seatd/elogind | libseat for devices; the systemd session target is optional, skipped when systemd isn't present |
+| 11 | Middle-click paste | Off by default, optional | The zwp\_primary\_selection global is not created unless primary\_selection = true in config, so Wayland apps can't middle-click paste. XWayland's PRIMARY selection isn't bridged to Wayland unless the option is on. Reloading the config creates or removes the global live. |
+
+**wgpu research track (decision 9).** Two routes, to try after M4. (a) Implement Smithay's `Renderer`, `ImportMem` and `ImportDma` traits on wgpu. The hard part is importing client dmabufs, which wgpu doesn't expose; it needs `wgpu-hal` Vulkan interop (`VK_EXT_external_memory_dma_buf`). (b) Keep GLES for compositing and draw decorations and effects with vello on wgpu offscreen, sharing the result as a dmabuf texture. Route (b) is smaller and reuses Purple's vello code for decorations.
+
+1. **Smithay dependency.** crates.io 0.7.0 (June 2025, stable but over a year behind) or a pinned git revision of `master`. *Recommend git revision,* as niri and COSMIC do; bump it deliberately every few weeks.&#32;
+2. **Config format.** TOML (simple, serde-native), KDL (niri's choice, nicer nesting), or a script (Lua). *Recommend TOML* for the MVP; scripted behaviour belongs in plugins, not config.
+3. **License.** GPL-3.0 (copyleft, like niri) or MIT/Apache-2.0 (like Smithay). This decides what licenses plugins may use when linked in-process. *Your call;* GPL-3.0 keeps forks open, MIT/Apache invites commercial plugin authors.
+4. **Default window management.** Floating (familiar, simplest) or tiling. *Recommend floating* for the MVP, with a tiling plugin as the first post-MVP proof of the API.
+5. **XWayland in the MVP?** *Recommend yes (M5):* Steam, many games, JetBrains IDEs on older versions and some Electron apps still need it.
+6. **Tier-2 runtime.** WASM components (sandboxed, any language) or Lua (simpler, AwesomeWM-like). *Recommend WASM,* because "permissive" and "plugins can't crash the session" pull in the same direction.
+7. **Shell strategy.** Rely on existing tools (Waybar, fuzzel, mako, swaybg) for the MVP, then build `proxima-shell` later — in Rust (iced or smithay-client-toolkit) or GTK4 + gtk4-layer-shell. *Recommend existing tools first.*
+8. **Permission model.** Fully open for the MVP, or a per-client allowlist from day one. *Recommend open,* with the filtering hooks designed in so a permissions plugin can be added without core changes.
+9. **Renderer.** GLES only, or also Pixman (software, for VMs without GPU acceleration). *Recommend GLES first,* Pixman as a fallback in M4 if testing in VMs matters to you.
+10. **Init system support.** systemd-only, or also seatd/elogind distros (Void, Alpine, Gentoo OpenRC). libseat covers both for devices; only the session-target step is systemd-specific. *Recommend supporting both;* it costs little.
+
+## 13. Glossary and sources
+
+| Term | Meaning |
+| --- | --- |
+| Compositor | The Wayland display server: combines client buffers into the screen image and routes input |
+| Client | Any app connected to the compositor's socket |
+| Global | A protocol interface the compositor advertises via `wl_registry` |
+| Surface (`wl_surface`) | A rectangle of pixels a client fills; meaningless until it gets a role |
+| Role | What a surface is for: toplevel window, popup, subsurface, cursor, layer surface |
+| Toplevel | An application window (`xdg_toplevel`) |
+| Layer surface | A surface pinned to a monitor layer (background, bottom, top, overlay): bars, wallpapers |
+| Commit | Atomically apply a surface's pending state (buffer, damage, size) |
+| Damage | The region of a surface or output that changed and must be redrawn |
+| Configure / ack | Compositor proposes size and state; client acknowledges and redraws to match |
+| Serial | A number tagging input events; clients pass it back to prove a request (e.g. move) follows real input |
+| Seat | A group of input devices used by one person (one keyboard focus, one pointer) |
+| Grab | Temporary redirection of all pointer input to a handler, e.g. while dragging a window |
+| CSD / SSD | Client-side / server-side decorations |
+| shm / dmabuf | Buffers in shared CPU memory / buffers in GPU memory passed as file descriptors |
+| DRM / KMS | Linux kernel graphics: device access / modesetting (choosing resolution, showing a buffer) |
+| CRTC, connector, plane | KMS parts: scan-out engine, physical port (HDMI, DP), image layer the CRTC blends |
+| Page flip / vblank | Swapping the displayed buffer / the moment between refreshes when that is safe |
+| GBM / EGL | Allocating GPU buffers / binding OpenGL ES to them |
+| libinput | Library that turns raw evdev input into pointer, keyboard and gesture events |
+| libseat / logind / seatd | Services that grant a user process access to DRM and input devices without root |
+| calloop | The callback-based event loop Smithay is built around |
+| XWayland | An X server that runs as a Wayland client, so X11 apps work |
+| D-Bus session bus | The per-login message bus desktop apps use to find and talk to each other |
+| Activation environment | Environment variables the bus gives to services it starts on demand |
+| Portal | `xdg-desktop-portal`: D-Bus services for file choosers, screenshots, settings, used by sandboxed and modern apps |
+| WIT | WebAssembly Interface Types: the language for defining WASM component APIs |
+
+### Sources
+
+- [Smithay repository and README](https://github.com/Smithay/smithay) — features, system dependencies, anvil/smallvil, compositors using it; [getting started guide](https://github.com/Smithay/smithay/blob/master/GETTING_STARTED.md)
+- [smithay 0.7.0 on docs.rs](https://docs.rs/crate/smithay/latest) — latest release, published 2025-06-24
+- [Smithay feature flags](https://docs.rs/crate/smithay/latest/features)
+- [Guix bug 52031](https://issues.guix.gnu.org/52031) — gnome-terminal fails under sway until `WAYLAND_DISPLAY` is in the D-Bus activation environment
+- [The Wayland Protocol (book)](https://wayland-book.com/) by Drew DeVault — the best free introduction; read chapters 1–10 alongside M0–M2
+
+Other figures in this doc (protocol module names, frame budgets, app behaviour) come from general knowledge of the Wayland ecosystem and should be checked against the Smithay revision we pin.

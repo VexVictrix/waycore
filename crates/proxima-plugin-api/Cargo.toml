@@ -1,0 +1,10 @@
+[package]
+name = "proxima-plugin-api"
+description = "Public plugin API for Proxima: traits, Event, Command, WindowInfo. No Smithay types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

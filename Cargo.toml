@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "proxima",
+    "proximactl",
+    "crates/proxima-core",
+    "crates/proxima-plugin-api",
+    "crates/proxima-plugin-host",
+    "crates/proxima-ipc",
+    "crates/proxima-config",
+    "plugins/wm-floating",
+    "plugins/deco-basic",
+    "plugins/keybinds",
+]
+# What a bare `cargo run` / `cargo build` / `cargo test` uses: everything except
+# proximactl, so `cargo run` starts the compositor. Use `--workspace` to include
+# proximactl, and `cargo run -p proximactl` to run it.
+default-members = [
+    "proxima",
+    "crates/proxima-core",
+    "crates/proxima-plugin-api",
+    "crates/proxima-plugin-host",
+    "crates/proxima-ipc",
+    "crates/proxima-config",
+    "plugins/wm-floating",
+    "plugins/deco-basic",
+    "plugins/keybinds",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+proxima-core = { path = "crates/proxima-core" }
+proxima-config = { path = "crates/proxima-config" }
+proxima-plugin-api = { path = "crates/proxima-plugin-api" }
+
+# Smithay is pinned to a git revision of master (DESIGN.md, decision 1).
+# Bump it deliberately, in its own commit.
+# Pinned: 2026-11-26, "xdg_foreign: allow the compositor to export toplevels".
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "46643d204d61eef18bfb17faa814559af70504ed", default-features = false }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+xcursor = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

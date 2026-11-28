@@ -1,0 +1,37 @@
+# Proxima
+
+Proxima is a modular, permissive Wayland compositor in Rust, built on Smithay. The full design and milestone plan is in `docs/DESIGN.md`. Read it before starting a milestone, and keep it current when a decision changes.
+
+## About the developer
+
+Jaden is new to Wayland and low-level display protocols. When you introduce a concept (a protocol, a Smithay type, a DRM/KMS detail), explain it briefly in plain words, in chat or in a short doc comment. Prefer small, runnable steps over large drops of code.
+
+## Decided (see DESIGN.md section 12)
+
+- Smithay: a pinned git revision of `master`, not crates.io. Bump it deliberately, in its own commit.
+- Config: TOML (`serde` + `toml`). No embedded scripting language.
+- License: dual MIT / Apache-2.0.
+- Default window management: floating (`wm-floating` plugin).
+- XWayland: part of the MVP (milestone M5).
+- Runtime plugins after the MVP: WASM components (`wasmtime` + WIT). Not Lua, not Rust dylibs.
+- Shell: Jaden's own, built on his graphics library Purple (winit, vello, wgpu). Proxima only provides protocols (layer-shell, foreign-toplevel, later `proxima_shell_v1`). Waybar and fuzzel are for testing only.
+- Permissions: fully open. Every global goes to every client, but keep the filtering hooks in the design.
+- Renderer: Smithay's `GlesRenderer` for the MVP. wgpu is a post-MVP research track.
+- Init systems: support both systemd and seatd/elogind. The systemd session target is optional.
+- Middle-click paste: off by default. Create the `zwp_primary_selection` global only when `primary_selection = true` is set in config, and bridge XWayland's PRIMARY selection only then too.
+
+## Architecture rules
+
+- Mechanism in the core, policy in plugins. Built-in behaviour (the window manager, decorations, keybinds) ships as plugins on the public API.
+- Everything is a `Command`. Keybindings, IPC, D-Bus and plugins all go through the same enum.
+- `proxima-plugin-api` must not depend on `smithay`. Plugins see `WindowId`s and snapshots, never Smithay types.
+- A plugin panic or a misbehaving client must never crash the session: disable the plugin, or disconnect the client.
+- Everything runs single-threaded on the calloop event loop. Never block inside a handler or plugin hook.
+
+## Working conventions
+
+- Work milestone by milestone (M0 to M6 in DESIGN.md section 10), and tick off the checklist items as they land.
+- Develop with the nested winit backend until M4.
+- Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before committing. (`--workspace` includes `proximactl`, which is left out of `default-members` so a bare `cargo run` starts the compositor.)
+- Use `tracing` for logs, not `println!`.
+- Use smallvil and anvil, in the Smithay repo, as reference code.

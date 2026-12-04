@@ -438,19 +438,44 @@ The MVP needs about 15 protocols; most have ready-made Smithay helpers. Mileston
 | `wp_viewporter` | Scaled/cropped surfaces (video) | `viewporter` | M2 |
 | `zxdg_decoration_manager_v1` | Server-side decoration negotiation | `shell::xdg::decoration` | M3 |
 | XWayland | X11 apps | `smithay::xwayland` | M5 |
-| `zwlr_layer_shell_v1` | Bars, docks, wallpapers, launchers | `shell::wlr_layer` | M6 |
+| `zwlr_layer_shell_v1` | Bars, docks, wallpapers, launchers; its `overlay` layer draws above fullscreen windows | `shell::wlr_layer` | M6 |
 | `wp_cursor_shape_v1` | Named cursors without cursor surfaces | `cursor_shape` | M6 |
 | `wp_presentation` | Frame timing for video players | `presentation` | M6 |
 | `ext-foreign-toplevel-list`, `wlr-foreign-toplevel-management` | Taskbars, window switchers | `foreign_toplevel_list` (ext); wlr variant custom | M6 |
 | `wlr-data-control` / `ext-data-control` | Clipboard managers, wl-clipboard | `selection::wlr_data_control` | M6 |
 | `wp_fractional_scale_v1` | Crisp HiDPI at 125%, 150% | `fractional_scale` | Post-MVP |
 | `text-input-v3`, `input-method-v2` | Input methods (CJK, emoji) | `text_input`, `input_method` | Post-MVP |
-| `pointer-constraints`, `relative-pointer` | Games, 3D apps | `pointer_constraints`, `relative_pointer` | Post-MVP |
+| `pointer-constraints`, `relative-pointer` | Games, 3D apps | `pointer_constraints`, `relative_pointer` | Overlays |
+| `waycore_overlay_v1` (ours) | Overlays attached to one app's window (see "Overlays" below) | custom | Overlays |
 | `ext-session-lock` | Screen lockers (swaylock) | `session_lock` | Post-MVP |
 | `idle-inhibit`, `ext-idle-notify` | Video players stop screen blanking; idle daemons | `idle_inhibit`, `idle_notify` | Post-MVP |
 | `virtual-keyboard`, `wlr-virtual-pointer` | Automation (wtype, on-screen keyboards) | `virtual_keyboard`; pointer custom | Post-MVP |
 | `ext-image-copy-capture`, `wlr-screencopy` | Screenshots, screen sharing | check Smithay master; may be custom | Post-MVP |
 | `ext-workspace` | Workspace widgets in bars | custom | Post-MVP |
+
+### Overlays
+
+An *overlay* is a picture drawn on top of an app, even a fullscreen game: a Steam-style in-game menu, an FPS counter, a chat or recording widget. Waydesk (and any other desktop on Waycore) should be able to make one with any toolkit or graphics API.
+
+**Two ways to build one.** Steam injects a library into the game (`LD_PRELOAD`) that hooks the game's Vulkan or OpenGL "present" call and draws its menu into the game's own frames. That needs code for every graphics API, breaks when the game changes how it presents, and trips anti-cheat. The other way, gamescope's, is to make the overlay a separate Wayland client and have the *compositor* draw its surface above the game. The compositor already holds every app's finished buffers, so this works for any app, whatever it draws with, X11 games under Xwayland included. **Waycore uses the compositor way and never injects into apps** (decision 12).
+
+**Output-wide overlays: layer-shell.** `zwlr_layer_shell_v1` has four layers: background, bottom, top and overlay. Waycore stacks them as background → bottom → windows → top → fullscreen window → overlay, so an `overlay` layer surface covers a whole monitor, fullscreen games included. This needs nothing new beyond M6, as long as M6 draws the overlay layer above fullscreen windows.
+
+**Per-app overlays: `waycore_overlay_v1`.** Layer surfaces belong to a monitor, not to a window. For an overlay that sits on one app (follows its window when it moves or resizes, stays under windows stacked above it, disappears when it closes), Waycore adds a small protocol of its own:
+
+- `get_overlay(new_id, wl_surface, target)`: makes the surface an overlay of `target`, an `ext_foreign_toplevel_handle_v1`, so overlay clients name windows the same standard way taskbars do.
+- Events: `configure(width, height)` with the target's content size; `target_state(focused, fullscreen)`; `closed` when the target goes away.
+- Requests: `set_input_mode(passthrough | capture)`.
+
+The compositor draws the overlay right after its target, clipped to the target's content, in the target's place in the stack.
+
+**Input.** In *passthrough* mode the overlay gets no input; it also sets an empty input region (`wl_surface.set_input_region`), the standard way to let clicks fall through. That suits HUDs and counters. In *capture* mode the overlay gets the keyboard and pointer while the app keeps its activated state, so a game doesn't pause just because the menu opened (whether it should pause is the app's business). If the game had locked or confined the pointer (pointer-constraints) or was reading raw motion (relative-pointer), Waycore suspends that and shows the cursor while capture lasts, then restores it.
+
+**The toggle key.** Wayland clients can't grab global hotkeys, and every action goes through `Command`. So the key (for example Shift+Tab) is a binding in the `keybinds` plugin, which sees keys before any app does, and runs a command such as `SetOverlayCapture { window, capture }`. The overlay client learns about it from an `input_mode` event. A game that uses keyboard-shortcuts-inhibit must not be able to swallow this key, the same rule as VT switching.
+
+**Performance.** A fullscreen game is normally shown by *direct scanout*: its buffer goes straight to the display with no compositing copy. Drawing anything on top normally ends that. `DrmCompositor` tries to put small surfaces on a hardware *overlay plane* (a second layer the display hardware blends itself), so a small HUD can often keep the game on direct scanout; a big menu costs one composited frame per refresh while it is open. Overlays get their own frame callbacks and redraw at their own pace.
+
+**Policy.** Overlays aren't windows: they get no `WindowId` and the WM plugin doesn't place them. With permissions fully open (decision 8), any client may create one, but the overlay manager goes through the same per-client filter hook as other globals, so a permissions plugin can later restrict it.
 
 **Permissive defaults.** Every global above is advertised to every client. A later `permissions` plugin can filter globals per client using Smithay's per-client global filters and `wp_security_context` (which Flatpak uses to tag sandboxed clients).
 
@@ -560,6 +585,15 @@ Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) a
 
 ### After the MVP
 
+**Overlays (first post-MVP milestone).** Exit: a Purple test client shows a Steam-style menu over a fullscreen Wayland game and a fullscreen X11 game, toggled with a key, with the game still running underneath. See "Overlays" in section 9.
+
+- [ ] Fullscreen for Wayland and X11 windows (M6), with the layer-shell `overlay` layer drawn above it
+- [ ] pointer-constraints and relative-pointer, suspended while an overlay captures input
+- [ ] `waycore_overlay_v1` (XML in `protocols/`): targets from `ext-foreign-toplevel-list`, passthrough and capture modes
+- [ ] `SetOverlayCapture` command and a default toggle binding in `keybinds`
+- [ ] Check that small passthrough overlays leave a fullscreen game on direct scanout (hardware test)
+
+
 WASM plugin host (tier 2) and WIT API; D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so Waydesk can replace Waybar and fuzzel.
 
 ## 11. Repository layout
@@ -597,7 +631,7 @@ waycore/
 │   ├── deco-basic/
 │   └── keybinds/
 ├── waycorectl/                # CLI client for the IPC socket
-├── protocols/                 # waycore-shell-v1.xml (later)
+├── protocols/                 # waycore-shell-v1.xml, waycore-overlay-v1.xml (later)
 ├── wit/                       # waycore.wit for WASM plugins (later)
 ├── resources/
 │   ├── waycore.desktop        # -> /usr/share/wayland-sessions/
@@ -613,7 +647,7 @@ waycore/
 
 ## 12. Decisions
 
-All ten are decided. The table records each choice and what it changes in the plan; the list under it keeps the original options next to your comments.
+All twelve are decided. The table records each choice and what it changes in the plan; the list under it keeps the original options next to your comments.
 
 | # | Decision | Chosen | What it changes |
 | --- | --- | --- | --- |
@@ -628,6 +662,7 @@ All ten are decided. The table records each choice and what it changes in the pl
 | 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. wgpu becomes a post-MVP research track (below) |
 | 10 | Init systems | Both systemd and seatd/elogind | libseat for devices; the systemd session target is optional, skipped when systemd isn't present |
 | 11 | Middle-click paste | Off by default, optional | The zwp\_primary\_selection global is not created unless primary\_selection = true in config, so Wayland apps can't middle-click paste. XWayland's PRIMARY selection isn't bridged to Wayland unless the option is on. Reloading the config creates or removes the global live. |
+| 12 | Overlays | Compositor-drawn; never injected into apps | Layer-shell `overlay` layer for whole-monitor overlays, `waycore_overlay_v1` for overlays on one window; works with any graphics API and under Xwayland (section 9, "Overlays") |
 
 **wgpu research track (decision 9).** Two routes, to try after M4. (a) Implement Smithay's `Renderer`, `ImportMem` and `ImportDma` traits on wgpu. The hard part is importing client dmabufs, which wgpu doesn't expose; it needs `wgpu-hal` Vulkan interop (`VK_EXT_external_memory_dma_buf`). (b) Keep GLES for compositing and draw decorations and effects with vello on wgpu offscreen, sharing the result as a dmabuf texture. Route (b) is smaller and reuses Purple's vello code for decorations.
 

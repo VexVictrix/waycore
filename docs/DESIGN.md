@@ -443,7 +443,7 @@ The MVP needs about 15 protocols; most have ready-made Smithay helpers. Mileston
 | `zwlr_layer_shell_v1` | Bars, docks, wallpapers, launchers; its `overlay` layer draws above fullscreen windows | `shell::wlr_layer` | M6 |
 | `wp_cursor_shape_v1` | Named cursors without cursor surfaces | `cursor_shape` | M6 |
 | `wp_presentation` | Frame timing for video players | `presentation` | M6 |
-| `ext-foreign-toplevel-list`, `wlr-foreign-toplevel-management` | Taskbars, window switchers | `foreign_toplevel_list` (ext); wlr variant custom | M6 |
+| `ext-foreign-toplevel-list`, `wlr-foreign-toplevel-management` | Taskbars, window switchers | `foreign_toplevel_list` (ext); wlr variant ours (`handlers/foreign_toplevel.rs`) | M6 |
 | `wlr-data-control` / `ext-data-control` | Clipboard managers, wl-clipboard | `selection::wlr_data_control` | M6 |
 | `wp_fractional_scale_v1` | Crisp HiDPI at 125%, 150% | `fractional_scale` | Post-MVP |
 | `text-input-v3`, `input-method-v2` | Input methods (CJK, emoji) | `text_input`, `input_method` | Post-MVP |
@@ -580,7 +580,7 @@ Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plu
 Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) and no session crashes.
 
 - [x] Layer shell (`handlers/layer_shell.rs`): stacked background → bottom → windows → top → overlay, for drawing and for clicks; a surface whose input region excludes the point lets clicks through. Exclusive zones shrink each output's *work area*, which WM plugins get as `OutputInfo::work_area` and maximized windows fill (refitted when a panel comes or goes). Keyboard: `exclusive` top/overlay surfaces take every key until they close, then focus returns to the top window; `on_demand` ones are focused by a click. Layer-surface popups stay on their output. Unplugging a monitor closes its layer surfaces. Verified nested with gtk4-layer-shell test clients (bar, wallpaper, exclusive launcher); popups from a layer surface not yet checked by hand
-- [ ] cursor-shape, presentation-time, foreign-toplevel, data-control
+- [x] cursor-shape (every named shape loaded from the xcursor theme at startup; missing ones show the arrow), presentation-time (feedback marked presented at vblank with the kernel's timestamp on hardware; right after the swap nested), foreign-toplevel (`handlers/foreign_toplevel.rs`: ext list through Smithay, wlr management implemented here; activate, close and (un)maximize become `Command`s, minimize and fullscreen are ignored until those states exist), data-control (wlr and ext; middle-click paste through them follows `primary_selection` at startup). Verified nested: globals advertised; foreign-toplevel with a raw-protocol test taskbar (list, state, maximize, close). Not checked by hand: cursor shapes under a real pointer, data-control with wl-clipboard (not installed), presentation timing on hardware
 - [ ] Portal config file; sanity checks at startup with clear error messages
 - [ ] Packaging (AUR / Nix / Fedora COPR), README, default config with comments
 - [ ] Tag v0.1.0

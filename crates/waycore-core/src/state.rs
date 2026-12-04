@@ -177,6 +177,9 @@ pub struct Waycore {
     pub presentation_state: smithay::wayland::presentation::PresentationState,
     /// The monotonic clock presentation times are measured on.
     pub clock: smithay::utils::Clock<smithay::utils::Monotonic>,
+    /// `ext_foreign_toplevel_list_v1` and `zwlr_foreign_toplevel_manager_v1`:
+    /// the window list taskbars see (`handlers/foreign_toplevel.rs`).
+    pub foreign_toplevels: crate::handlers::foreign_toplevel::ForeignToplevels,
     /// `zwlr_layer_shell_v1`: panels, wallpapers, launchers, overlays
     /// (see `handlers/layer_shell.rs`).
     pub layer_shell_state: WlrLayerShellState,
@@ -293,6 +296,7 @@ impl Waycore {
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xwayland_shell_state = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let foreign_toplevels = crate::handlers::foreign_toplevel::ForeignToplevels::new(&dh);
         let clock = smithay::utils::Clock::<smithay::utils::Monotonic>::new();
         let presentation_state =
             smithay::wayland::presentation::PresentationState::new::<Self>(&dh, clock.id() as u32);
@@ -358,6 +362,7 @@ impl Waycore {
             xdg_decoration_state,
             xwayland_shell_state,
             layer_shell_state,
+            foreign_toplevels,
             presentation_state,
             clock,
             cursor_shape_state,
@@ -450,6 +455,7 @@ impl Waycore {
         self.space.refresh();
         self.popups.cleanup();
         self.refresh_layers();
+        self.sync_foreign_toplevels();
         self.refresh_decorations();
         if std::mem::take(&mut self.needs_redraw) {
             self.schedule_render();

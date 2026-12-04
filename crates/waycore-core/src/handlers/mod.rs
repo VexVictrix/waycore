@@ -17,6 +17,7 @@ mod buffers;
 mod compositor;
 mod data_device;
 mod decoration;
+pub mod foreign_toplevel;
 mod layer_shell;
 mod xdg_activation;
 mod xdg_shell;

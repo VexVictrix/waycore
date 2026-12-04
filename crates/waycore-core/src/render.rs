@@ -176,8 +176,8 @@ pub fn cursor_elements<R: WaycoreRenderer>(
             let location = to_physical(position, hotspot, scale);
             render_elements_from_surface_tree(renderer, surface, location, scale, 1.0, Kind::Cursor)
         }
-        CursorImageStatus::Named(_) => {
-            let frame = cursor.frame(time);
+        CursorImageStatus::Named(icon) => {
+            let frame = cursor.frame_for(*icon, time);
             let location = to_physical(position, frame.hotspot, scale);
             match MemoryRenderBufferRenderElement::from_buffer(
                 renderer,

@@ -91,6 +91,13 @@ impl SeatHandler for Waycore {
 /// methods ignore every constraint.
 impl PointerConstraintsHandler for Waycore {}
 
+/// Graphics tablets are post-MVP, but the cursor-shape protocol also
+/// covers tablet pens, so Smithay asks for this trait. Pens would target
+/// surfaces, like the pointer.
+impl smithay::input::tablet::TabletSeatHandler for Waycore {
+    type ToolFocus = WlSurface;
+}
+
 /// `wl_output`: nothing to customize; Smithay answers all requests.
 impl OutputHandler for Waycore {}
 

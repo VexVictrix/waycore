@@ -165,6 +165,13 @@ pub struct Waycore {
     /// `xwayland_shell_v1`: lets Xwayland tell us which Wayland surface
     /// belongs to which X11 window.
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
+    /// `wp_cursor_shape_manager_v1`: apps ask for a named cursor (`text`,
+    /// `pointer`, resize arrows) instead of drawing one; see `cursor.rs`.
+    pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
+    /// `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1`:
+    /// clipboard managers and `wl-copy`/`wl-paste` (`handlers/data_device.rs`).
+    pub wlr_data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
+    pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     /// `zwlr_layer_shell_v1`: panels, wallpapers, launchers, overlays
     /// (see `handlers/layer_shell.rs`).
     pub layer_shell_state: WlrLayerShellState,
@@ -281,6 +288,15 @@ impl Waycore {
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xwayland_shell_state = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let cursor_shape_state = smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
+        let wlr_data_control_state = smithay::wayland::selection::wlr_data_control::DataControlState::new::<
+            Self,
+            _,
+        >(&dh, primary_selection_state.as_ref(), |_| true);
+        let ext_data_control_state = smithay::wayland::selection::ext_data_control::DataControlState::new::<
+            Self,
+            _,
+        >(&dh, primary_selection_state.as_ref(), |_| true);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -334,6 +350,9 @@ impl Waycore {
             xdg_decoration_state,
             xwayland_shell_state,
             layer_shell_state,
+            cursor_shape_state,
+            wlr_data_control_state,
+            ext_data_control_state,
             layer_focus: None,
             work_areas: HashMap::new(),
             xwm: None,

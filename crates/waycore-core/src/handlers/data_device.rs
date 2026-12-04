@@ -93,3 +93,25 @@ impl WaylandDndGrabHandler for Waycore {
         }
     }
 }
+
+/// `zwlr_data_control_manager_v1` and `ext_data_control_manager_v1`: let a
+/// program read and set the clipboard without having focus. Clipboard
+/// managers (history tools) and `wl-copy` / `wl-paste` use them. That makes
+/// them privileged (any client could watch everything copied); with
+/// permissions fully open (decision 8) every client gets them, but the
+/// filter passed when creating them is where a permissions plugin would
+/// step in.
+///
+/// Middle-click paste through data-control follows `primary_selection` as
+/// it was at startup: the protocol decides when the global is created.
+impl smithay::wayland::selection::wlr_data_control::DataControlHandler for Waycore {
+    fn data_control_state(&mut self) -> &mut smithay::wayland::selection::wlr_data_control::DataControlState {
+        &mut self.wlr_data_control_state
+    }
+}
+
+impl smithay::wayland::selection::ext_data_control::DataControlHandler for Waycore {
+    fn data_control_state(&mut self) -> &mut smithay::wayland::selection::ext_data_control::DataControlState {
+        &mut self.ext_data_control_state
+    }
+}

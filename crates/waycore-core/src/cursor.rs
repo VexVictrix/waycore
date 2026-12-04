@@ -1,18 +1,19 @@
-//! The default cursor image, loaded from an xcursor theme.
+//! Cursor images, loaded from an xcursor theme.
 //!
-//! Clients usually set their own cursor (a *cursor surface*, an ordinary
-//! `wl_surface` with the cursor role). When none is set (pointer over the
-//! empty background, or a client that asks for a named shape), Waycore draws
-//! the `default` arrow from the user's xcursor theme: the same `.xcursor`
-//! files X11 used, in `/usr/share/icons/<theme>/cursors/`.
-//!
-//! Named shapes (`text`, `pointer`, resize arrows...) arrive with the
-//! cursor-shape protocol in M6; until then every named shape shows `default`.
+//! Clients set the cursor in one of two ways: their own *cursor surface* (an
+//! ordinary `wl_surface` with the cursor role), or a *named shape* through
+//! the cursor-shape protocol (`text` over a text field, `pointer` over a
+//! link, resize arrows on edges). For named shapes, and when no client sets
+//! one (the empty background), Waycore draws the image from the user's
+//! xcursor theme: the same `.xcursor` files X11 used, in
+//! `/usr/share/icons/<theme>/cursors/`. Every shape is loaded once at
+//! startup, so drawing never reads files.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
+    input::pointer::CursorIcon,
     utils::{Logical, Point, Transform},
 };
 use xcursor::{CursorTheme, parser::parse_xcursor};
@@ -31,9 +32,54 @@ pub struct CursorFrame {
     pub size: (u16, u16),
 }
 
-/// The loaded default cursor (possibly animated).
+/// Every named shape of the cursor-shape protocol, besides `Default`.
+const SHAPES: [CursorIcon; 35] = {
+    use CursorIcon::*;
+    [
+        ContextMenu,
+        Help,
+        Pointer,
+        Progress,
+        Wait,
+        Cell,
+        Crosshair,
+        Text,
+        VerticalText,
+        Alias,
+        Copy,
+        Move,
+        NoDrop,
+        NotAllowed,
+        Grab,
+        Grabbing,
+        EResize,
+        NResize,
+        NeResize,
+        NwResize,
+        SResize,
+        SeResize,
+        SwResize,
+        WResize,
+        EwResize,
+        NsResize,
+        NeswResize,
+        NwseResize,
+        ColResize,
+        RowResize,
+        AllScroll,
+        ZoomIn,
+        ZoomOut,
+        DndAsk,
+        AllResize,
+    ]
+};
+
+/// The loaded cursor images (each possibly animated).
 pub struct Cursor {
+    /// The `default` arrow.
     frames: Vec<CursorFrame>,
+    /// Named shapes the theme has. Missing ones show the default arrow.
+    named: HashMap<CursorIcon, Vec<CursorFrame>>,
 }
 
 impl Cursor {
@@ -46,41 +92,61 @@ impl Cursor {
             .and_then(|s| s.parse().ok())
             .unwrap_or(24u32);
 
-        match load_theme_cursor(&theme, size) {
-            Ok(frames) => {
-                tracing::debug!(%theme, size, frames = frames.len(), "loaded xcursor theme");
-                Self { frames }
-            }
+        let cursor_theme = CursorTheme::load(&theme);
+        let frames = match load_theme_cursor(&cursor_theme, "default", size) {
+            Ok(frames) => frames,
             Err(err) => {
                 tracing::warn!(%theme, "can't load the xcursor theme ({err}); using a built-in cursor");
-                Self {
-                    frames: vec![fallback_arrow()],
-                }
+                vec![fallback_arrow()]
             }
-        }
+        };
+        // Each shape under its CSS name, else under one of its older X11
+        // names (themes differ: `pointer` is often `hand2`).
+        let named: HashMap<_, _> = SHAPES
+            .iter()
+            .filter_map(|&icon| {
+                std::iter::once(icon.name())
+                    .chain(icon.alt_names().iter().copied())
+                    .find_map(|name| load_theme_cursor(&cursor_theme, name, size).ok())
+                    .map(|frames| (icon, frames))
+            })
+            .collect();
+        tracing::debug!(%theme, size, shapes = named.len(), "loaded xcursor theme");
+        Self { frames, named }
     }
 
-    /// The frame to show at `time` (only matters for animated cursors).
+    /// The default arrow's frame to show at `time`.
     pub fn frame(&self, time: Duration) -> &CursorFrame {
-        let total: u32 = self.frames.iter().map(|f| f.delay_ms).sum();
-        if total == 0 {
-            return &self.frames[0];
-        }
-        let mut t = (time.as_millis() % u128::from(total)) as u32;
-        for frame in &self.frames {
-            if t < frame.delay_ms {
-                return frame;
-            }
-            t -= frame.delay_ms;
-        }
-        &self.frames[0]
+        animated(&self.frames, time)
+    }
+
+    /// A named shape's frame to show at `time`; the default arrow when the
+    /// theme doesn't have that shape.
+    pub fn frame_for(&self, icon: CursorIcon, time: Duration) -> &CursorFrame {
+        animated(self.named.get(&icon).unwrap_or(&self.frames), time)
     }
 }
 
-fn load_theme_cursor(theme: &str, size: u32) -> Result<Vec<CursorFrame>, String> {
-    let path = CursorTheme::load(theme)
-        .load_icon("default")
-        .ok_or("theme has no 'default' cursor")?;
+/// The frame of a (possibly animated) cursor to show at `time`.
+fn animated(frames: &[CursorFrame], time: Duration) -> &CursorFrame {
+    let total: u32 = frames.iter().map(|f| f.delay_ms).sum();
+    if total == 0 {
+        return &frames[0];
+    }
+    let mut t = (time.as_millis() % u128::from(total)) as u32;
+    for frame in frames {
+        if t < frame.delay_ms {
+            return frame;
+        }
+        t -= frame.delay_ms;
+    }
+    &frames[0]
+}
+
+fn load_theme_cursor(theme: &CursorTheme, name: &str, size: u32) -> Result<Vec<CursorFrame>, String> {
+    let path = theme
+        .load_icon(name)
+        .ok_or_else(|| format!("theme has no '{name}' cursor"))?;
     let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let images = parse_xcursor(&data).ok_or("invalid xcursor file")?;
 

@@ -17,6 +17,7 @@ mod buffers;
 mod compositor;
 mod data_device;
 mod decoration;
+mod layer_shell;
 mod xdg_activation;
 mod xdg_shell;
 
@@ -38,7 +39,7 @@ use crate::{Waycore, focus::KeyboardFocusTarget};
 impl SeatHandler for Waycore {
     // Smithay's seat is generic over "what can have focus". Keyboard focus
     // can be an X11 window (see `focus.rs`); the pointer always targets a
-    // surface. Layer-shell (M6) may extend the enum.
+    // surface (a window's, a popup's or a layer surface's).
     type KeyboardFocus = KeyboardFocusTarget;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;

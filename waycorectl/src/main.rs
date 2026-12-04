@@ -192,10 +192,13 @@ fn print_reply(reply: Reply) {
         }
         Reply::Outputs(os) => {
             for o in os {
-                println!(
-                    "{}  {}x{} at {},{}",
-                    o.name, o.rect.w, o.rect.h, o.rect.x, o.rect.y
-                );
+                let (r, w) = (o.rect, o.work_area);
+                print!("{}  {}x{} at {},{}", o.name, r.w, r.h, r.x, r.y);
+                if w != r {
+                    // Panels reserve part of the screen.
+                    print!("  (work area {}x{} at {},{})", w.w, w.h, w.x, w.y);
+                }
+                println!();
             }
         }
         Reply::Focused(Some(w)) => print_window(&w),

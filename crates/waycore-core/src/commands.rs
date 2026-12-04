@@ -185,6 +185,16 @@ impl Waycore {
         if window.is_some_and(|w| crate::state::window_id(w).is_none()) {
             return;
         }
+        // A launcher (an exclusive layer surface) keeps the keyboard until it
+        // closes; a clicked window is only raised meanwhile.
+        if self.exclusive_layer().is_some() {
+            if let Some(window) = window {
+                self.space.raise_element(window, false);
+                self.queue_redraw();
+            }
+            return;
+        }
+        self.layer_focus = None;
         let serial = SERIAL_COUNTER.next_serial();
         match window {
             Some(window) => {

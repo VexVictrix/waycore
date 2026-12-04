@@ -58,6 +58,7 @@ impl CompositorHandler for Waycore {
         }
 
         self.handle_xdg_commit(surface);
+        self.handle_layer_commit(surface);
         resize_grab::handle_commit(&mut self.space, surface);
         self.queue_redraw();
     }

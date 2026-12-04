@@ -21,10 +21,11 @@ fn info(name: &'static str) -> PluginInfo {
     }
 }
 
-/// The usable area: the active output, or a fallback when there is none.
+/// The usable area: the active output's work area (the screen minus
+/// panels), or a fallback when there is no output.
 fn area(cx: &Context) -> Rect {
     cx.active_output()
-        .map(|o| o.rect)
+        .map(|o| o.work_area)
         .unwrap_or(Rect::new(0, 0, 1280, 720))
 }
 

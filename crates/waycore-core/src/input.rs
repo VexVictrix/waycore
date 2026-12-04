@@ -169,7 +169,9 @@ impl Waycore {
             self.cursor_status = CursorImageStatus::default_named();
         }
         let focus = match under {
-            Some(Under::Surface { surface, origin, .. }) => Some((surface, origin)),
+            Some(Under::Surface { surface, origin, .. } | Under::Layer { surface, origin, .. }) => {
+                Some((surface, origin))
+            }
             _ => None,
         };
         pointer.motion(
@@ -241,7 +243,7 @@ impl Waycore {
         mods: ModifiersState,
     ) -> bool {
         let under = self.under(location);
-        let window = under.as_ref().map(|u| u.window().clone());
+        let window = under.as_ref().and_then(|u| u.window().cloned());
 
         let event = PointerEvent {
             button,
@@ -259,6 +261,16 @@ impl Waycore {
             return true;
         }
 
+        // A click on a layer surface (panel, launcher) focuses it if it
+        // takes keys on demand, and leaves the windows alone. An exclusive
+        // layer surface keeps the keyboard regardless.
+        if let Some(Under::Layer { layer, .. }) = &under {
+            let exclusive = self.exclusive_layer();
+            if layer.can_receive_keyboard_focus() && exclusive.is_none_or(|e| &e == layer) {
+                self.focus_layer(layer);
+            }
+            return false;
+        }
         self.focus_window(window.as_ref());
         let Some(Under::Decoration { window, action }) = under else {
             return false;

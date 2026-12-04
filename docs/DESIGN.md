@@ -579,7 +579,7 @@ Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plu
 
 Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) and no session crashes.
 
-- [ ] Layer shell: exclusive zones shrink the usable area; keyboard interactivity for launchers
+- [x] Layer shell (`handlers/layer_shell.rs`): stacked background → bottom → windows → top → overlay, for drawing and for clicks; a surface whose input region excludes the point lets clicks through. Exclusive zones shrink each output's *work area*, which WM plugins get as `OutputInfo::work_area` and maximized windows fill (refitted when a panel comes or goes). Keyboard: `exclusive` top/overlay surfaces take every key until they close, then focus returns to the top window; `on_demand` ones are focused by a click. Layer-surface popups stay on their output. Unplugging a monitor closes its layer surfaces. Verified nested with gtk4-layer-shell test clients (bar, wallpaper, exclusive launcher); popups from a layer surface not yet checked by hand
 - [ ] cursor-shape, presentation-time, foreign-toplevel, data-control
 - [ ] Portal config file; sanity checks at startup with clear error messages
 - [ ] Packaging (AUR / Nix / Fedora COPR), README, default config with comments

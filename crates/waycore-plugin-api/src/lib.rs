@@ -86,4 +86,7 @@ pub struct OutputInfo {
     pub name: String,
     /// Where the output sits in the global coordinate plane, in logical pixels.
     pub rect: Rect,
+    /// The part of `rect` not reserved by panels and docks (their
+    /// layer-shell *exclusive zones*). Place and size windows inside it.
+    pub work_area: Rect,
 }

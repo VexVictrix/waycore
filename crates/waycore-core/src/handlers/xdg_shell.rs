@@ -177,10 +177,14 @@ impl XdgShellHandler for Waycore {
             return;
         };
         let kind = PopupKind::Xdg(surface);
-        let Some(root) = find_popup_root_surface(&kind)
-            .ok()
-            .and_then(|root| self.window_for_surface(&root))
-            .and_then(|window| window.toplevel().map(|t| t.wl_surface().clone()))
+        // The popup's root is a window or a layer surface (a panel's menu).
+        let Some(root) =
+            find_popup_root_surface(&kind)
+                .ok()
+                .and_then(|root| match self.window_for_surface(&root) {
+                    Some(window) => window.toplevel().map(|t| t.wl_surface().clone()),
+                    None => self.layer_for_surface(&root).map(|_| root),
+                })
         else {
             return;
         };
@@ -269,11 +273,31 @@ impl Waycore {
     ///
     /// Positioner geometry is relative to the parent window, so the output
     /// rectangle is translated into that coordinate system first.
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
+    pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
         let kind = PopupKind::Xdg(popup.clone());
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
+        // A layer surface's popup: keep it on that layer surface's output.
+        // Coordinates are relative to the layer surface.
+        if let Some((output, layer)) = self.layer_for_surface(&root) {
+            let Some(layer_loc) = smithay::desktop::layer_map_for_output(&output)
+                .layer_geometry(&layer)
+                .map(|g| g.loc)
+            else {
+                return;
+            };
+            let Some(output_geo) = self.space.output_geometry(&output) else {
+                return;
+            };
+            let mut target = smithay::utils::Rectangle::from_size(output_geo.size);
+            target.loc -= layer_loc;
+            target.loc -= get_popup_toplevel_coords(&kind);
+            popup.with_pending_state(|state| {
+                state.geometry = state.positioner.get_unconstrained_geometry(target);
+            });
+            return;
+        }
         let Some(window) = self.window_for_surface(&root) else {
             return;
         };

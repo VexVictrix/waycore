@@ -13,7 +13,7 @@ use std::{
 use anyhow::Context as _;
 use smithay::wayland::seat::WaylandFocus as _;
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{LayerSurface, PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorImageStatus},
     reexports::{
         calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic},
@@ -29,7 +29,10 @@ use smithay::{
         dmabuf::DmabufState,
         output::OutputManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
-        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
+        shell::{
+            wlr_layer::{Layer, WlrLayerShellState},
+            xdg::{XdgShellState, decoration::XdgDecorationState},
+        },
         shm::ShmState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
@@ -83,12 +86,21 @@ pub enum Under {
         window: Window,
         action: Option<DecoAction>,
     },
+    /// A layer-shell surface (panel, wallpaper, launcher, overlay) or one of
+    /// its popups. `origin` as for `Surface`.
+    Layer {
+        layer: LayerSurface,
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+    },
 }
 
 impl Under {
-    pub fn window(&self) -> &Window {
+    /// The window under the point; `None` over a layer surface.
+    pub fn window(&self) -> Option<&Window> {
         match self {
-            Self::Surface { window, .. } | Self::Decoration { window, .. } => window,
+            Self::Surface { window, .. } | Self::Decoration { window, .. } => Some(window),
+            Self::Layer { .. } => None,
         }
     }
 }
@@ -153,6 +165,15 @@ pub struct Waycore {
     /// `xwayland_shell_v1`: lets Xwayland tell us which Wayland surface
     /// belongs to which X11 window.
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
+    /// `zwlr_layer_shell_v1`: panels, wallpapers, launchers, overlays
+    /// (see `handlers/layer_shell.rs`).
+    pub layer_shell_state: WlrLayerShellState,
+    /// The layer surface we gave keyboard focus to (a launcher, a lock-like
+    /// overlay), so focus can go back to a window when it closes.
+    pub layer_focus: Option<LayerSurface>,
+    /// Each output's work area (global coordinates) as last seen, by output
+    /// name: what's left after panels reserve their exclusive zones.
+    pub work_areas: HashMap<String, Rect>,
     /// The X11 window manager, while Xwayland runs.
     pub xwm: Option<smithay::xwayland::X11Wm>,
     /// Xwayland's display number (`DISPLAY=:N`), while it runs.
@@ -259,6 +280,7 @@ impl Waycore {
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xwayland_shell_state = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -311,6 +333,9 @@ impl Waycore {
             xdg_activation_state,
             xdg_decoration_state,
             xwayland_shell_state,
+            layer_shell_state,
+            layer_focus: None,
+            work_areas: HashMap::new(),
             xwm: None,
             xdisplay: None,
             xwayland_restarts: 0,
@@ -395,6 +420,7 @@ impl Waycore {
         }
         self.space.refresh();
         self.popups.cleanup();
+        self.refresh_layers();
         self.refresh_decorations();
         if std::mem::take(&mut self.needs_redraw) {
             self.schedule_render();
@@ -480,6 +506,45 @@ impl Waycore {
     /// included) and then by its frame, so a window's title bar correctly
     /// covers the windows below it.
     pub fn under(&self, point: Point<f64, Logical>) -> Option<Under> {
+        // Front to back: overlay and top layers, windows, then bottom and
+        // background layers (the same order as rendering).
+        if let Some(under) = self.layer_under(point, &[Layer::Overlay, Layer::Top]) {
+            return Some(under);
+        }
+        self.window_under(point)
+            .or_else(|| self.layer_under(point, &[Layer::Bottom, Layer::Background]))
+    }
+
+    /// The layer surface under `point` among `layers` (in that order). A
+    /// surface whose input region excludes the point (a click-through
+    /// overlay) is skipped, so the click reaches what's below.
+    fn layer_under(&self, point: Point<f64, Logical>, layers: &[Layer]) -> Option<Under> {
+        let output = self.space.output_under(point).next()?;
+        let output_loc = self.space.output_geometry(output)?.loc;
+        let map = layer_map_for_output(output);
+        let local = point - output_loc.to_f64();
+        for &kind in layers {
+            // Later-mapped surfaces of one layer are drawn on top.
+            for layer in map.layers_on(kind).rev() {
+                let Some(geo) = map.layer_geometry(layer) else {
+                    continue;
+                };
+                if let Some((surface, offset)) =
+                    layer.surface_under(local - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                {
+                    return Some(Under::Layer {
+                        layer: layer.clone(),
+                        surface,
+                        origin: (offset + geo.loc + output_loc).to_f64(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The window (or its frame) under `point`.
+    fn window_under(&self, point: Point<f64, Logical>) -> Option<Under> {
         for window in self.space.elements().rev() {
             let Some(loc) = self.space.element_location(window) else {
                 continue;
@@ -527,7 +592,9 @@ impl Waycore {
     /// in global coordinates. `None` over decorations and the background.
     pub fn surface_under(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self.under(point)? {
-            Under::Surface { surface, origin, .. } => Some((surface, origin)),
+            Under::Surface { surface, origin, .. } | Under::Layer { surface, origin, .. } => {
+                Some((surface, origin))
+            }
             Under::Decoration { .. } => None,
         }
     }

@@ -6,10 +6,11 @@
 //! and draws only those.
 //!
 //! Order on screen (DESIGN.md section 4, "Rendering"), front to back:
-//! the cursor, then windows from the `Space`, top window first, each as its
-//! popups, its surfaces, then its server-side frame. Building the list per
+//! the cursor; `overlay` and `top` layer surfaces; windows from the `Space`,
+//! top window first, each as its popups, its surfaces, then its server-side
+//! frame; `bottom` and `background` layer surfaces. Building the list per
 //! window (rather than all windows, then all frames) keeps a lower window's
-//! title bar from being drawn over a higher window. Layer-shell joins in M6.
+//! title bar from being drawn over a higher window.
 //!
 //! **No graphics API here.** Everything in this file is generic over
 //! [`WaycoreRenderer`]: any Smithay renderer that can import client buffers
@@ -28,13 +29,13 @@ use smithay::{
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
     },
-    desktop::{Space, Window, utils::send_frames_surface_tree},
+    desktop::{Space, Window, layer_map_for_output, utils::send_frames_surface_tree},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
     render_elements,
     utils::IsAlive,
     utils::{Logical, Physical, Point, Scale},
-    wayland::compositor,
+    wayland::{compositor, shell::wlr_layer::Layer},
 };
 use waycore_plugin_api::WindowId;
 
@@ -64,7 +65,31 @@ render_elements! {
     Memory = MemoryRenderBufferRenderElement<R>,
 }
 
-/// The windows (with popups and decorations) to draw on `output`, front to back.
+/// Layer surfaces (with their popups) of `output` on `layers`, front to
+/// back, in the order given.
+fn layer_elements<R: WaycoreRenderer>(
+    renderer: &mut R,
+    output: &Output,
+    layers: &[Layer],
+    scale: Scale<f64>,
+) -> Vec<WaycoreRenderElement<R>> {
+    let map = layer_map_for_output(output);
+    let mut elements = Vec::new();
+    for &kind in layers {
+        // Later-mapped surfaces of one layer are on top.
+        for layer in map.layers_on(kind).rev() {
+            let Some(geo) = map.layer_geometry(layer) else {
+                continue;
+            };
+            let loc = geo.loc.to_physical_precise_round(scale);
+            elements.extend(layer.render_elements::<WaycoreRenderElement<R>>(renderer, loc, scale, 1.0));
+        }
+    }
+    elements
+}
+
+/// Everything below the cursor on `output`, front to back: upper layer
+/// surfaces, the windows (with popups and decorations), lower layer surfaces.
 pub fn space_elements<R: WaycoreRenderer>(
     renderer: &mut R,
     space: &Space<Window>,
@@ -73,7 +98,7 @@ pub fn space_elements<R: WaycoreRenderer>(
     scale: Scale<f64>,
 ) -> Vec<WaycoreRenderElement<R>> {
     let output_loc = space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
-    let mut elements = Vec::new();
+    let mut elements = layer_elements(renderer, output, &[Layer::Overlay, Layer::Top], scale);
     for window in space.elements().rev() {
         let Some(loc) = space.element_location(window) else {
             continue;
@@ -107,6 +132,12 @@ pub fn space_elements<R: WaycoreRenderer>(
             }
         }
     }
+    elements.extend(layer_elements(
+        renderer,
+        output,
+        &[Layer::Bottom, Layer::Background],
+        scale,
+    ));
     elements
 }
 
@@ -185,6 +216,9 @@ impl Waycore {
             if outputs.contains(output) || (outputs.is_empty() && first) {
                 window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
             }
+        }
+        for layer in layer_map_for_output(output).layers() {
+            layer.send_frame(output, time, throttle, |_, _| Some(output.clone()));
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor_status {
             send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));

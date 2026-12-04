@@ -499,6 +499,7 @@ fn connector_disconnected(state: &mut Waycore, crtc: crtc::Handle) {
         return;
     };
     tracing::info!(name = surface.output.name(), "monitor disconnected");
+    state.close_layers_on(&surface.output);
     surface.output.leave_all();
     state.space.unmap_output(&surface.output);
     state.display_handle.remove_global::<Waycore>(surface.global);

@@ -126,6 +126,7 @@ impl Waycore {
                     id: output_id(o),
                     name: o.name(),
                     rect: Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h),
+                    work_area: self.work_area(o),
                 })
             })
             .collect()
@@ -480,13 +481,7 @@ impl Waycore {
             return;
         }
         let content = if maximized {
-            let Some(area) = self
-                .space
-                .outputs_for_element(window)
-                .first()
-                .or_else(|| self.space.outputs().next())
-                .and_then(|o| self.space.output_geometry(o))
-            else {
+            let Some(area) = self.maximize_area(window) else {
                 return;
             };
             let restore = self.frame_rect(window);
@@ -494,7 +489,7 @@ impl Waycore {
             if let Some(meta) = self.windows.get_mut(&id) {
                 meta.restore = restore;
             }
-            insets.shrink(Rect::new(area.loc.x, area.loc.y, area.size.w, area.size.h))
+            insets.shrink(area)
         } else {
             let restore = self.windows.get_mut(&id).and_then(|m| m.restore.take());
             let insets = self.insets_if(window, false);
@@ -524,6 +519,43 @@ impl Waycore {
         self.space
             .map_element(window.clone(), (content.x, content.y), false);
         self.configure_window(window, content);
+        self.queue_redraw();
+    }
+
+    /// The area a maximized window fills: its output's work area (the
+    /// screen minus panels).
+    fn maximize_area(&self, window: &Window) -> Option<Rect> {
+        let output = self
+            .space
+            .outputs_for_element(window)
+            .first()
+            .cloned()
+            .or_else(|| self.space.outputs().next().cloned())?;
+        Some(self.work_area(&output))
+    }
+
+    /// Fits maximized windows to their work area again (a panel appeared,
+    /// went away or changed size).
+    pub fn refit_maximized(&mut self) {
+        let maximized: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                window_id(w)
+                    .and_then(|id| self.windows.get(&id))
+                    .is_some_and(|m| m.maximized)
+            })
+            .cloned()
+            .collect();
+        for window in maximized {
+            let Some(area) = self.maximize_area(&window) else {
+                continue;
+            };
+            let content = self.insets_if(&window, true).shrink(area);
+            self.space
+                .map_element(window.clone(), (content.x, content.y), false);
+            self.configure_window(&window, content);
+        }
         self.queue_redraw();
     }
 

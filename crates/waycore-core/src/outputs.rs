@@ -114,6 +114,9 @@ impl Waycore {
 
         self.clamp_pointer();
         self.fixup_window_positions();
+        // Output sizes may have changed: lay panels out again. This also
+        // refits maximized windows when a work area changed.
+        self.layers_changed();
         self.rearrange();
         self.queue_redraw();
     }

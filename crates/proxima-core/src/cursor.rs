@@ -25,6 +25,10 @@ pub struct CursorFrame {
     pub hotspot: Point<i32, Logical>,
     /// How long this frame shows in an animated cursor, in milliseconds.
     delay_ms: u32,
+    /// The raw xcursor pixels (B, G, R, A bytes) and size, for X11 apps
+    /// (the X server draws their default cursor itself).
+    pub pixels: Vec<u8>,
+    pub size: (u16, u16),
 }
 
 /// The loaded default cursor (possibly animated).
@@ -102,6 +106,8 @@ fn load_theme_cursor(theme: &str, size: u32) -> Result<Vec<CursorFrame>, String>
             ),
             hotspot: (img.xhot as i32, img.yhot as i32).into(),
             delay_ms: img.delay,
+            pixels: img.pixels_rgba.clone(),
+            size: (img.width as u16, img.height as u16),
         })
         .collect())
 }
@@ -151,5 +157,7 @@ fn fallback_arrow() -> CursorFrame {
         ),
         hotspot: (0, 0).into(),
         delay_ms: 0,
+        size: (w as u16, h as u16),
+        pixels,
     }
 }

@@ -124,6 +124,34 @@ pub(crate) fn resized(
     ))
 }
 
+impl ResizeSurfaceGrab {
+    /// X11 windows take position and size together, so the opposite edge
+    /// can be kept still right away (no waiting for a commit).
+    fn resize_x11(
+        &mut self,
+        data: &mut Proxima,
+        x11: &smithay::xwayland::X11Surface,
+        delta: Point<f64, Logical>,
+    ) {
+        let min = x11.min_size().unwrap_or_default();
+        let max = x11.max_size().unwrap_or_default();
+        let size = resized(self.initial_rect.size, self.edges, delta, min, max);
+        self.last_window_size = size;
+        let mut loc = self.initial_rect.loc;
+        if self.edges.left {
+            loc.x += self.initial_rect.size.w - size.w;
+        }
+        if self.edges.top {
+            loc.y += self.initial_rect.size.h - size.h;
+        }
+        data.space.map_element(self.window.clone(), loc, false);
+        if let Err(err) = x11.configure(Rectangle::new(loc, size)) {
+            tracing::debug!(?err, "couldn't resize the X11 window");
+        }
+        data.queue_redraw();
+    }
+}
+
 impl PointerGrab<Proxima> for ResizeSurfaceGrab {
     fn motion(
         &mut self,
@@ -136,6 +164,9 @@ impl PointerGrab<Proxima> for ResizeSurfaceGrab {
         handle.motion(data, None, event);
 
         let Some(toplevel) = self.window.toplevel() else {
+            if let Some(x11) = self.window.x11_surface().cloned() {
+                self.resize_x11(data, &x11, event.location - self.start_data.location);
+            }
             return;
         };
         let (min, max) = compositor::with_states(toplevel.wl_surface(), |states| {

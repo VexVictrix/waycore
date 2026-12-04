@@ -56,15 +56,20 @@ impl Proxima {
             }
             Command::Close(id) => {
                 // Asks politely; the client decides when (and whether) to close.
-                if let Some(toplevel) = window(self, id).as_ref().and_then(Window::toplevel) {
-                    toplevel.send_close();
+                if let Some(w) = window(self, id) {
+                    self.close_window(&w);
                 }
             }
             Command::Kill(id) => {
-                let client = window(self, id)
-                    .as_ref()
-                    .and_then(Window::toplevel)
-                    .and_then(|t| t.wl_surface().client());
+                let Some(w) = window(self, id) else { return };
+                if w.x11_surface().is_some() {
+                    // Its Wayland client is Xwayland itself; disconnecting it
+                    // would kill every X11 app. Ask politely instead.
+                    tracing::warn!(%id, "can't kill a single X11 app yet; asking it to close");
+                    self.close_window(&w);
+                    return;
+                }
+                let client = w.toplevel().and_then(|t| t.wl_surface().client());
                 if let Some(client) = client {
                     tracing::info!(%id, "killing the window's client");
                     self.display_handle
@@ -176,13 +181,17 @@ impl Proxima {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        // Override-redirect X11 windows (menus) never take focus.
+        if window.is_some_and(|w| crate::state::window_id(w).is_none()) {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         match window {
             Some(window) => {
                 // `true`: activate this window and deactivate all others.
                 self.space.raise_element(window, true);
-                let surface = window.toplevel().map(|t| t.wl_surface().clone());
-                keyboard.set_focus(self, surface, serial);
+                let target = self.focus_target(window);
+                keyboard.set_focus(self, target, serial);
             }
             None => {
                 for window in self.space.elements() {
@@ -225,6 +234,12 @@ fn spawn(cmd: &[String], extra_env: &[(String, String)], session_env: &[(String,
         return;
     };
     let mut command = std::process::Command::new(program);
+    // Without our Xwayland (disabled, or not up yet), a DISPLAY inherited
+    // from the host desktop would send X11 apps there instead.
+    let has_display = session_env.iter().chain(extra_env).any(|(k, _)| k == "DISPLAY");
+    if !has_display {
+        command.env_remove("DISPLAY");
+    }
     command
         .args(args)
         .envs(session_env.iter().map(|(k, v)| (k, v)))

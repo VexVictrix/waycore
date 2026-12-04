@@ -32,6 +32,9 @@ pub struct SessionEnv {
     systemd_previous: Vec<String>,
     /// `proxima-session.target` was started and must be stopped on exit.
     target_started: bool,
+    /// The "nested on the host's bus" warning was shown (export runs again
+    /// when Xwayland is up).
+    warned_nested: bool,
 }
 
 /// The optional systemd user target for a Proxima session (DESIGN.md
@@ -86,6 +89,7 @@ impl SessionEnv {
             exported_to_systemd: Vec::new(),
             systemd_previous: Vec::new(),
             target_started: false,
+            warned_nested: false,
         }
     }
 
@@ -128,7 +132,7 @@ impl SessionEnv {
             std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
         );
         let targets = export_targets(nested, private_bus);
-        if nested && !targets.dbus {
+        if nested && !targets.dbus && !std::mem::replace(&mut self.warned_nested, true) {
             tracing::warn!(
                 "nested on your desktop's own D-Bus session: not exporting WAYLAND_DISPLAY there, \
                  or your desktop's apps would open inside Proxima. D-Bus-started apps \
@@ -163,14 +167,25 @@ impl SessionEnv {
         }
 
         if targets.systemd {
-            let names: Vec<&str> = self.vars.iter().map(|(k, _)| k.as_str()).collect();
-            self.systemd_previous = systemd_environment(&connection)
-                .into_iter()
-                .filter(|kv| kv.split_once('=').is_some_and(|(k, _)| names.contains(&k)))
+            // Only names not snapshotted by an earlier export (Proxima exports
+            // again when Xwayland adds DISPLAY); the others now hold our values.
+            let new_names: Vec<String> = self
+                .vars
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !self.exported_to_systemd.contains(k))
                 .collect();
-            if !self.systemd_previous.is_empty() {
+            let previous: Vec<String> = systemd_environment(&connection)
+                .into_iter()
+                .filter(|kv| {
+                    kv.split_once('=')
+                        .is_some_and(|(k, _)| new_names.iter().any(|n| n == k))
+                })
+                .collect();
+            self.systemd_previous.extend(previous.iter().cloned());
+            if !previous.is_empty() {
                 tracing::warn!(
-                    previous = ?self.systemd_previous,
+                    ?previous,
                     "systemd --user already has session variables (another session of yours is running?); \
                      they'll be restored when Proxima exits"
                 );
@@ -186,7 +201,9 @@ impl SessionEnv {
                 Ok(_) => {
                     tracing::info!("exported the session environment to systemd --user");
                     self.exported_to_systemd = self.vars.iter().map(|(k, _)| k.clone()).collect();
-                    self.target_started = systemd_unit(&connection, "StartUnit", SESSION_TARGET);
+                    if !self.target_started {
+                        self.target_started = systemd_unit(&connection, "StartUnit", SESSION_TARGET);
+                    }
                 }
                 // Expected without systemd (seatd/elogind systems).
                 Err(err) => tracing::info!(%err, "systemd --user not available; skipped"),

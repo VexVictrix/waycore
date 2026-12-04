@@ -125,7 +125,9 @@ fn main() -> anyhow::Result<()> {
     // so D-Bus-activated apps (gnome-terminal-server) find our socket.
     let nested = state.backend.is_nested();
     state.session_env.export(nested);
-    state.run_autostart();
+    // Autostart runs once Xwayland is ready (or failed, or is disabled), so
+    // X11 programs in it find DISPLAY.
+    state.start_xwayland();
 
     event_loop.run(None, &mut state, |state| state.on_loop_iteration())?;
 

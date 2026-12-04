@@ -179,7 +179,7 @@ libinput (or winit, when nested) produces `InputEvent`s that go to one function,
 2. **Pointer motion.** Update the cursor position, clamp to outputs, find the surface under it (`space.element_under` + `window.surface_under`), then `pointer.motion(…)` and `pointer.frame(…)`. If the point is on a decoration, the core handles it instead of the client.
 3. **Buttons.** Click-to-focus: set keyboard focus and raise the window, then forward the button. Moves and resizes are *grabs*: objects implementing `PointerGrab` (`MoveSurfaceGrab`, `ResizeSurfaceGrab`) that temporarily receive all pointer events until the button is released. They start from a client request (`xdg_toplevel.move`), a decoration click, or Mod+drag (Mod is Super on hardware, Alt when nested; see M1).
 
-Focus targets are enums (`KeyboardFocusTarget`, `PointerFocusTarget`) over Window, LayerSurface, Popup and (later) X11 surface, because Smithay's seat is generic over the focus type.
+Focus targets are enums (`KeyboardFocusTarget`, `PointerFocusTarget`) over Window, LayerSurface, Popup and (later) X11 surface, because Smithay's seat is generic over the focus type. *As built (M5):* keyboard focus is `KeyboardFocusTarget { Surface(WlSurface), X11(X11Surface) }` in `focus.rs`, because an X11 window needs the X server told about focus (`SetInputFocus`, `WM_TAKE_FOCUS`). Pointer focus stays a plain `WlSurface`: Xwayland reads the pointer from its Wayland surfaces.
 
 ### Rendering
 
@@ -385,7 +385,7 @@ Nested (winit backend), Proxima shares your desktop's session bus and `systemd -
 - **xdg-desktop-portal** — file choosers, dark-mode setting, open-URI, screenshots; used by GTK4, Firefox and every Flatpak. Ship `/usr/share/xdg-desktop-portal/proxima-portals.conf` with `default=gtk`; the portal matches it against `XDG_CURRENT_DESKTOP=Proxima`. Screen-cast portals need screencopy (post-MVP).
 - **Accessibility bus (at-spi)** — apps start it on demand over D-Bus; nothing to do.
 - **Secrets (gnome-keyring) and polkit agent** — optional for MVP; recommended via autostart.
-- **XWayland** — Proxima starts Xwayland on demand (Smithay's `XWayland` + `X11Wm`), then exports `DISPLAY` the same way as step 4.
+- **XWayland** — Proxima starts Xwayland at startup (Smithay's `XWayland` + `X11Wm`), then exports `DISPLAY` the same way as step 4. Autostart waits until Xwayland is ready (at most 5 s), so X11 programs in it find `DISPLAY`. Changed from "on demand" in M5: Smithay creates the X11 sockets and starts the server in one call, so a lazy start would mean re-implementing its socket setup. `[xwayland] enabled = false` turns it off.
 
 ### MVP acceptance test
 
@@ -513,12 +513,16 @@ Exit: choose "Proxima" in GDM/SDDM, log in, land in Proxima with gnome-terminal 
 
 ### M5 — XWayland
 
-Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plugin as Wayland windows.
+Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plugin as Wayland windows. **Partly verified (nested):** xterm, xeyes and Steam aren't installed on the dev machine; Firefox (`MOZ_ENABLE_WAYLAND=0`) and VS Code (`--ozone-platform=x11`) ran as X11 apps, placed by the `floating` plugin, focused, maximized and closed through the usual commands. VS Code with its native title bar got `deco-basic` decorations.
 
-- [ ] Start Xwayland lazily on first X11 connection; export `DISPLAY`
-- [ ] `X11Wm` + `XwmHandler`: map, configure, focus, override-redirect menus
-- [ ] Unify `Window` (Wayland and X11) behind the `WindowId` registry
-- [ ] Clipboard bridging between X11 and Wayland
+- [x] Start Xwayland and export `DISPLAY` — at startup rather than lazily (see section 8, "Other session pieces"); restarted up to 3 times if it crashes (verified by killing it nested). Apps get `DISPLAY` only from our Xwayland: an inherited host `DISPLAY` is removed from children while it isn't up
+- [x] `X11Wm` + `XwmHandler`: map, configure, focus, override-redirect menus (`xwayland.rs`). X11 apps may resize themselves but not move once mapped; menus and tooltips place themselves and are drawn on top without a `WindowId`. X11 windows get server-side decorations unless their Motif hints say they draw their own
+- [x] Unify `Window` (Wayland and X11) behind the `WindowId` registry: same ids, metadata, WM plugin, decorations, events, IPC. `windows.rs` holds the operations that differ per kind (focus target, close, configure, position), so the rest of the core doesn't match on it. X11 apps learn every move (they place their own menus by it)
+- [x] Clipboard bridging between X11 and Wayland via `X11Wm`; X11 apps may read a selection only while one of them is focused. PRIMARY is bridged only with `clipboard.primary_selection = true` (decision 11). Not yet checked by hand (no xclip/wl-clipboard installed)
+
+**Fixed along the way.** Xwayland, started by Smithay, inherited the signals Proxima blocks for the event loop, so it couldn't be stopped with SIGTERM; they're now unblocked on the spawning thread around that call. Exporting the environment a second time (for `DISPLAY`) no longer re-snapshots systemd's previous values with our own.
+
+**Known limits.** `Kill` on an X11 window asks it to close instead (its Wayland client is Xwayland itself, shared by every X11 app). Fullscreen requests from X11 apps are ignored until fullscreen exists for Wayland apps too (M6). Xwayland runs at scale 1: on a HiDPI monitor X11 apps are upscaled and blurry.
 
 ### M6 — MVP polish and release
 
@@ -556,7 +560,9 @@ proxima/
 │   │   ├── src/cursor.rs      # xcursor theme image
 │   │   ├── src/render.rs      # render_elements!, per-output render
 │   │   ├── src/session.rs     # env export, D-Bus/systemd via zbus, autostart
-│   │   └── src/xwayland.rs    # (M5)
+│   │   ├── src/windows.rs     # operations shared by Wayland and X11 windows
+│   │   ├── src/focus.rs       # keyboard focus target: a surface or an X11 window
+│   │   └── src/xwayland.rs    # Xwayland, X11Wm callbacks, clipboard bridging
 │   ├── proxima-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
 │   ├── proxima-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
 │   ├── proxima-ipc/           # JSON schema shared by the core's socket server and proximactl

@@ -30,14 +30,16 @@ use smithay::{
     },
 };
 
-use crate::Proxima;
+use smithay::wayland::seat::WaylandFocus as _;
+
+use crate::{Proxima, focus::KeyboardFocusTarget};
 
 /// `wl_seat`: keyboard and pointer.
 impl SeatHandler for Proxima {
-    // Smithay's seat is generic over "what can have focus". In M1 that is just
-    // a surface. When layer-shell (M6) and X11 windows (M5) arrive, these
-    // become enums (DESIGN.md section 4, "Input").
-    type KeyboardFocus = WlSurface;
+    // Smithay's seat is generic over "what can have focus". Keyboard focus
+    // can be an X11 window (see `focus.rs`); the pointer always targets a
+    // surface. Layer-shell (M6) may extend the enum.
+    type KeyboardFocus = KeyboardFocusTarget;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -56,13 +58,15 @@ impl SeatHandler for Proxima {
         self.backend.set_leds(leds);
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
         tracing::debug!(?focused, "keyboard focus changed");
         // Popups also take keyboard focus; only toplevels count for plugins.
-        let new = focused
-            .and_then(|s| self.window_for_surface(s))
-            .as_ref()
-            .and_then(crate::state::window_id);
+        let window = match focused {
+            Some(KeyboardFocusTarget::Surface(s)) => self.window_for_surface(s),
+            Some(KeyboardFocusTarget::X11(x)) => self.window_for_x11(x),
+            None => None,
+        };
+        let new = window.as_ref().and_then(crate::state::window_id);
         if focused.is_none() || new.is_some() {
             let old = std::mem::replace(&mut self.last_focus, new);
             if old != new {
@@ -71,7 +75,9 @@ impl SeatHandler for Proxima {
             }
         }
         // Only the focused client may read the clipboard.
-        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        let client = focused
+            .and_then(|f| f.wl_surface())
+            .and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         if self.primary_selection_enabled {
             set_primary_focus(&self.display_handle, seat, client);

@@ -30,9 +30,13 @@ impl CompositorHandler for Proxima {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        // Xwayland is inserted by Smithay with its own client data.
+        if let Some(xwayland) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &xwayland.compositor_state;
+        }
         &client
             .get_data::<ClientState>()
-            .expect("every client is inserted with ClientState")
+            .expect("every other client is inserted with ClientState")
             .compositor_state
     }
 

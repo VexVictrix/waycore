@@ -14,6 +14,7 @@ use anyhow::Context as _;
 use proxima_config::{Config, ConfigWatcher};
 use proxima_plugin_api::{Command, DecoAction, DecoMode, Insets, Rect, WindowId};
 use proxima_plugin_host::{PluginHost, Registry};
+use smithay::wayland::seat::WaylandFocus as _;
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState, keyboard::XkbConfig, pointer::CursorImageStatus},
@@ -40,8 +41,8 @@ use smithay::{
 };
 
 use crate::{
-    backend::Backend, cursor::Cursor, decorations::DecoRasterizer, decorations::Decoration, ipc::IpcServer,
-    session::SessionEnv,
+    backend::Backend, cursor::Cursor, decorations::DecoRasterizer, decorations::Decoration,
+    focus::KeyboardFocusTarget, ipc::IpcServer, session::SessionEnv,
 };
 
 /// What the core remembers about each window, beyond Smithay's `Window`.
@@ -56,6 +57,8 @@ pub struct WindowMeta {
     /// The drawn frame, while the window uses server-side decorations.
     pub decoration: Option<Decoration>,
     pub maximized: bool,
+    /// X11 windows only: the decorator chose server-side decorations.
+    pub x11_ssd: bool,
     /// Asked to be maximized before it was mapped.
     pub maximize_on_map: bool,
     /// The frame before maximizing, to restore it.
@@ -147,6 +150,17 @@ pub struct Proxima {
     pub xdg_activation_state: XdgActivationState,
     /// `zxdg_decoration_manager_v1`: agreeing who draws the title bar.
     pub xdg_decoration_state: XdgDecorationState,
+    /// `xwayland_shell_v1`: lets Xwayland tell us which Wayland surface
+    /// belongs to which X11 window.
+    pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
+    /// The X11 window manager, while Xwayland runs.
+    pub xwm: Option<smithay::xwayland::X11Wm>,
+    /// Xwayland's display number (`DISPLAY=:N`), while it runs.
+    pub xdisplay: Option<u32>,
+    /// How often Xwayland was restarted after crashing.
+    pub xwayland_restarts: u32,
+    /// Autostart ran (it waits for Xwayland, see `start_xwayland`).
+    pub autostart_done: bool,
 
     // Desktop model
     /// The seat: one keyboard focus and one pointer, shared by all input devices.
@@ -239,6 +253,7 @@ impl Proxima {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let xwayland_shell_state = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
@@ -290,6 +305,11 @@ impl Proxima {
             viewporter_state,
             xdg_activation_state,
             xdg_decoration_state,
+            xwayland_shell_state,
+            xwm: None,
+            xdisplay: None,
+            xwayland_restarts: 0,
+            autostart_done: false,
             seat,
             space: Space::default(),
             unmapped: Vec::new(),
@@ -384,12 +404,22 @@ impl Proxima {
         id
     }
 
-    /// Finds the window (mapped or not) whose toplevel is this surface.
+    /// Finds the window (mapped or not, Wayland or X11) whose main surface
+    /// is this one. Override-redirect X11 windows (menus) are skipped.
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         self.space
             .elements()
             .chain(&self.unmapped)
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .filter(|w| window_id(w).is_some())
+            .find(|w| w.wl_surface().as_deref() == Some(surface))
+            .cloned()
+    }
+
+    /// Finds the window for an X11 surface, override-redirect ones included.
+    pub fn window_for_x11(&self, x11: &smithay::xwayland::X11Surface) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|w| w.x11_surface() == Some(x11))
             .cloned()
     }
 
@@ -402,10 +432,18 @@ impl Proxima {
     /// acked a configure with mode `ServerSide` and a decorator is loaded.
     pub fn is_ssd(&self, window: &Window) -> bool {
         use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-        self.plugins.has_decorator()
-            && window.toplevel().is_some_and(|t| {
-                t.with_committed_state(|s| s.and_then(|s| s.decoration_mode)) == Some(Mode::ServerSide)
-            })
+        if !self.plugins.has_decorator() {
+            return false;
+        }
+        if window.x11_surface().is_some() {
+            // X11 has no negotiation: the decorator decided when it mapped.
+            return window_id(window)
+                .and_then(|id| self.windows.get(&id))
+                .is_some_and(|m| m.x11_ssd);
+        }
+        window.toplevel().is_some_and(|t| {
+            t.with_committed_state(|s| s.and_then(|s| s.decoration_mode)) == Some(Mode::ServerSide)
+        })
     }
 
     /// The decoration insets of a window (zero without server-side decorations).
@@ -472,8 +510,10 @@ impl Proxima {
 
     /// The window that has keyboard focus, if any.
     pub fn focused_window(&self) -> Option<Window> {
-        let focus = self.seat.get_keyboard()?.current_focus()?;
-        self.window_for_surface(&focus)
+        match self.seat.get_keyboard()?.current_focus()? {
+            KeyboardFocusTarget::Surface(surface) => self.window_for_surface(&surface),
+            KeyboardFocusTarget::X11(x11) => self.window_for_x11(&x11),
+        }
     }
 
     /// The client surface under a point (for pointer focus), and its origin

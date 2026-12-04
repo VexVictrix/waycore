@@ -266,11 +266,7 @@ impl Proxima {
         match action {
             Some(DecoAction::Move) => self.start_move(&window, button, location),
             Some(DecoAction::Resize(edges)) => self.start_resize(&window, edges, button, location),
-            Some(DecoAction::Close) => {
-                if let Some(toplevel) = window.toplevel() {
-                    toplevel.send_close();
-                }
-            }
+            Some(DecoAction::Close) => self.close_window(&window),
             Some(DecoAction::Maximize) => {
                 if let Some(id) = window_id(&window) {
                     self.commands.push_back(proxima_plugin_api::Command::SetState(

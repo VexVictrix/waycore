@@ -83,3 +83,7 @@ accel_speed = 0.0
 # position = [0, 0]          # logical pixels; default: right of the previous one
 # scale = 1.0                # whole numbers look sharpest for now
 # transform = "normal"       # 90, 180, 270, flipped, flipped-90, ...
+
+[xwayland]
+# Run X11 apps (xterm, Steam, older games) through Xwayland. Takes effect at startup.
+enabled = true

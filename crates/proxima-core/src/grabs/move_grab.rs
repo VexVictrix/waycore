@@ -37,6 +37,8 @@ impl PointerGrab<Proxima> for MoveSurfaceGrab {
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        // X11 apps place their own menus, so they must know where they are.
+        data.sync_x11_geometry(&self.window);
         data.queue_redraw();
     }
 

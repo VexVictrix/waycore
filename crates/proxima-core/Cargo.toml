@@ -32,6 +32,7 @@ features = [
     "backend_udev",     # finding GPUs and noticing hot-plugged monitors
     "backend_libinput", # keyboards, mice and touchpads on real hardware
     "backend_session_libseat", # device access through logind or seatd
+    "xwayland",         # running X11 apps through Xwayland (M5)
     "renderer_gl",      # GlesRenderer
     "wayland_frontend", # the Wayland protocol server side
     "desktop",          # Space, Window, PopupManager

@@ -19,11 +19,15 @@
 //! - [`cursor`]: the xcursor theme image.
 //! - [`session`]: environment for apps, exported to D-Bus and systemd.
 //! - [`state`]: the [`Proxima`] struct and the Wayland socket.
+//! - [`windows`]: operations that work on Wayland and X11 windows alike.
+//! - [`focus`]: what can have keyboard focus (a surface or an X11 window).
+//! - [`xwayland`]: running Xwayland and managing X11 windows.
 
 pub mod backend;
 pub mod commands;
 pub mod cursor;
 pub mod decorations;
+pub mod focus;
 pub mod grabs;
 pub mod handlers;
 pub mod input;
@@ -33,6 +37,8 @@ pub mod plugins;
 pub mod render;
 pub mod session;
 pub mod state;
+pub mod windows;
+pub mod xwayland;
 
 pub use state::{ClientState, Proxima};
 

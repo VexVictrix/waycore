@@ -27,6 +27,8 @@ pub struct Config {
     pub clipboard: Clipboard,
     /// Which plugins fill which role.
     pub plugins: Plugins,
+    /// X11 apps.
+    pub xwayland: Xwayland,
     /// Each plugin's own settings, `[plugin.<name>]`. Proxima doesn't look
     /// inside; the plugin parses its table itself.
     pub plugin: BTreeMap<String, toml::Table>,
@@ -113,6 +115,21 @@ impl Output {
             ));
         }
         Ok(())
+    }
+}
+
+/// X11 app support.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Xwayland {
+    /// Start Xwayland so X11 apps (xterm, Steam, older games) run. Takes
+    /// effect at startup.
+    pub enabled: bool,
+}
+
+impl Default for Xwayland {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -478,6 +495,17 @@ mod tests {
         assert!(Config::from_toml("[output.X]\ntransform = \"sideways\"").is_err());
         assert!(Config::from_toml("[input.mouse]\naccel_speed = 3.0").is_err());
         assert_eq!(ModeSpec::parse("1920x1080").map(|m| m.refresh), Some(None));
+    }
+
+    #[test]
+    fn xwayland_is_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().xwayland.enabled);
+        assert!(
+            !Config::from_toml("[xwayland]\nenabled = false")
+                .unwrap()
+                .xwayland
+                .enabled
+        );
     }
 
     #[test]

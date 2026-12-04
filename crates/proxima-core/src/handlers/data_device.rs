@@ -15,7 +15,7 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::Serial,
     wayland::selection::{
-        SelectionHandler,
+        SelectionHandler, SelectionSource, SelectionTarget,
         data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
         primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
     },
@@ -23,8 +23,25 @@ use smithay::{
 
 use crate::Proxima;
 
+/// Smithay calls these when a *Wayland* app's selection changes, so the
+/// X11 side (Xwayland's clipboard) can follow. See `xwayland.rs`.
 impl SelectionHandler for Proxima {
     type SelectionUserData = ();
+
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.x11_new_selection(target, source.map(|s| s.mime_types()));
+    }
+
+    fn send_selection(
+        &mut self,
+        target: SelectionTarget,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        self.x11_send_selection(target, mime_type, fd);
+    }
 }
 
 impl DataDeviceHandler for Proxima {

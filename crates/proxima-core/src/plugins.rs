@@ -42,6 +42,10 @@ pub fn output_id(output: &Output) -> OutputId {
 
 /// The app id and title a window's client set.
 pub fn toplevel_ids(window: &Window) -> (String, String) {
+    if let Some(x11) = window.x11_surface() {
+        // X11's WM_CLASS plays the role of the app id.
+        return (x11.class(), x11.title());
+    }
     let Some(toplevel) = window.toplevel() else {
         return Default::default();
     };
@@ -96,12 +100,7 @@ impl Proxima {
             let size = window.geometry().size;
             Rect::new(0, 0, size.w, size.h)
         });
-        let focused = self
-            .seat
-            .get_keyboard()
-            .and_then(|k| k.current_focus())
-            .zip(window.toplevel())
-            .is_some_and(|(focus, t)| &focus == t.wl_surface());
+        let focused = self.focused_window().as_ref() == Some(window);
         Some(WindowInfo {
             id,
             app_id,
@@ -250,9 +249,11 @@ impl Proxima {
                 .seat
                 .get_keyboard()
                 .and_then(|k| k.current_focus())
-                .and_then(|s| {
+                .and_then(|focus| {
+                    use smithay::wayland::seat::WaylandFocus as _;
+                    let surface = focus.wl_surface()?;
                     self.display_handle
-                        .get_client(smithay::reexports::wayland_server::Resource::id(&s))
+                        .get_client(smithay::reexports::wayland_server::Resource::id(&*surface))
                         .ok()
                 });
             set_primary_focus(&self.display_handle, &self.seat, client);
@@ -366,8 +367,7 @@ impl Proxima {
             meta.title = title.clone();
             std::mem::take(&mut meta.maximize_on_map)
         });
-        self.space
-            .map_element(window.clone(), (content.x, content.y), false);
+        self.place_window(&window, content.x, content.y);
         tracing::info!(%id, %app_id, %title, x = content.x, y = content.y, "window mapped");
 
         if let Some(size) = placement.and_then(|p| p.size) {
@@ -428,12 +428,7 @@ impl Proxima {
         let content = self.insets(window).shrink(frame);
         self.space
             .map_element(window.clone(), (content.x, content.y), false);
-        if let Some(toplevel) = window.toplevel() {
-            toplevel.with_pending_state(|s| s.size = Some((content.w.max(1), content.h.max(1)).into()));
-            if toplevel.is_initial_configure_sent() {
-                toplevel.send_pending_configure();
-            }
-        }
+        self.configure_window(window, content);
         self.queue_redraw();
     }
 
@@ -455,9 +450,6 @@ impl Proxima {
     /// Maximizes a window to its output, or restores its earlier frame.
     pub fn set_maximized(&mut self, window: &Window, maximized: bool) {
         let Some(id) = window_id(window) else { return };
-        let Some(toplevel) = window.toplevel().cloned() else {
-            return;
-        };
         if self.windows.get(&id).is_none_or(|m| m.maximized == maximized) {
             return;
         }
@@ -492,19 +484,20 @@ impl Proxima {
         if let Some(meta) = self.windows.get_mut(&id) {
             meta.maximized = maximized;
         }
-        toplevel.with_pending_state(|s| {
-            if maximized {
-                s.states.set(xdg_toplevel::State::Maximized);
-            } else {
-                s.states.unset(xdg_toplevel::State::Maximized);
-            }
-            s.size = Some((content.w.max(1), content.h.max(1)).into());
-        });
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|s| {
+                if maximized {
+                    s.states.set(xdg_toplevel::State::Maximized);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Maximized);
+                }
+            });
+        } else if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_maximized(maximized);
         }
         self.space
             .map_element(window.clone(), (content.x, content.y), false);
+        self.configure_window(window, content);
         self.queue_redraw();
     }
 
@@ -514,6 +507,18 @@ impl Proxima {
     /// app (in its next configure). Only for apps with an xdg-decoration object.
     pub fn apply_deco_mode(&mut self, window: &Window) {
         let Some(id) = window_id(window) else { return };
+        if let Some(x11) = window.x11_surface() {
+            // X11 apps can't negotiate; an app that draws its own frame says
+            // so in its Motif hints (`is_decorated`).
+            let pref = x11.is_decorated().then_some(DecoMode::ClientSide);
+            let Some(info) = self.window_info(window) else {
+                return;
+            };
+            let mode =
+                self.with_plugins(|host, world, commands| host.deco_mode(world, commands, &info, pref));
+            self.with_meta(window, |m| m.x11_ssd = mode == DecoMode::ServerSide);
+            return;
+        }
         let Some(meta) = self.windows.get(&id).filter(|m| m.has_deco_object) else {
             return;
         };

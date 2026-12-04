@@ -184,6 +184,7 @@ impl XdgShellHandler for Proxima {
         else {
             return;
         };
+        let root = crate::focus::KeyboardFocusTarget::Surface(root);
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
             return;
         };

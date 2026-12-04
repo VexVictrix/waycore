@@ -1,8 +1,0 @@
-# Started by Proxima once its environment is exported (systemd only), so
-# user services that wait for a graphical session start with it: portals,
-# notification daemons, polkit agents. Stopped when Proxima exits.
-[Unit]
-Description=Proxima compositor session
-BindsTo=graphical-session.target
-Wants=graphical-session-pre.target
-After=graphical-session-pre.target

@@ -1,6 +1,6 @@
-# Proxima
+# Waycore
 
-Proxima is a modular, permissive Wayland compositor in Rust, built on Smithay. The full design and milestone plan is in `docs/DESIGN.md`. Read it before starting a milestone, and keep it current when a decision changes.
+Waycore (formerly Proxima) is a modular, permissive Wayland compositor in Rust, built on Smithay. It aims to be a foundation other desktop environments build on; the first is Waydesk (`../waydesk`), Jaden's desktop on his graphics library purple-gfx. The full design and milestone plan is in `docs/DESIGN.md`. Read it before starting a milestone, and keep it current when a decision changes.
 
 ## About the developer
 
@@ -14,7 +14,7 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 - Default window management: floating (`wm-floating` plugin).
 - XWayland: part of the MVP (milestone M5).
 - Runtime plugins after the MVP: WASM components (`wasmtime` + WIT). Not Lua, not Rust dylibs.
-- Shell: Jaden's own, built on his graphics library Purple (winit, vello, wgpu). Proxima only provides protocols (layer-shell, foreign-toplevel, later `proxima_shell_v1`). Waybar and fuzzel are for testing only.
+- Shell: Waydesk, Jaden's desktop, built on his graphics library Purple / purple-gfx (winit, vello, wgpu), possibly with some GTK4. Waycore holds no graphics-API-specific code outside its renderer backends, and only provides protocols (layer-shell, foreign-toplevel, later `waycore_shell_v1`). Waybar and fuzzel are for testing only.
 - Permissions: fully open. Every global goes to every client, but keep the filtering hooks in the design.
 - Renderer: Smithay's `GlesRenderer` for the MVP. wgpu is a post-MVP research track.
 - Init systems: support both systemd and seatd/elogind. The systemd session target is optional.
@@ -24,15 +24,15 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 
 - Mechanism in the core, policy in plugins. Built-in behaviour (the window manager, decorations, keybinds) ships as plugins on the public API.
 - Everything is a `Command`. Keybindings, IPC, D-Bus and plugins all go through the same enum.
-- `proxima-plugin-api` must not depend on `smithay`. Plugins see `WindowId`s and snapshots, never Smithay types.
+- `waycore-plugin-api` must not depend on `smithay`. Plugins see `WindowId`s and snapshots, never Smithay types.
 - A plugin panic or a misbehaving client must never crash the session: disable the plugin, or disconnect the client.
 - Everything runs single-threaded on the calloop event loop. Never block inside a handler or plugin hook.
 
 ## Working conventions
 
 - Work milestone by milestone (M0 to M6 in DESIGN.md section 10), and tick off the checklist items as they land.
-- Develop with the nested winit backend; `proxima` picks it automatically inside a desktop (`--backend winit|udev` overrides). Never start the udev backend from inside the user's desktop session: it asks logind for the GPU the desktop is using. Hardware testing happens from a TTY or the login manager, by Jaden. To test D-Bus-started apps (gnome-terminal, Nautilus) nested, run `dbus-run-session cargo run`: Proxima never exports its environment to the host desktop's bus or systemd.
-- Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before committing. (`--workspace` includes `proximactl`, which is left out of `default-members` so a bare `cargo run` starts the compositor.)
+- Develop with the nested winit backend; `waycore` picks it automatically inside a desktop (`--backend winit|udev` overrides). Never start the udev backend from inside the user's desktop session: it asks logind for the GPU the desktop is using. Hardware testing happens from a TTY or the login manager, by Jaden. To test D-Bus-started apps (gnome-terminal, Nautilus) nested, run `dbus-run-session cargo run`: Waycore never exports its environment to the host desktop's bus or systemd.
+- Run `cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` before committing. (`--workspace` includes `waycorectl`, which is left out of `default-members` so a bare `cargo run` starts the compositor.)
 - Use `tracing` for logs, not `println!`.
-- To see what a nested Proxima shows, use `proximactl screenshot /path.png` (GNOME blocks outside screenshots). `proximactl windows` lists windows; it finds the socket through `PROXIMA_SOCKET` or `WAYLAND_DISPLAY`. Stop a test instance with `proximactl quit`.
+- To see what a nested Waycore shows, use `waycorectl screenshot /path.png` (GNOME blocks outside screenshots). `waycorectl windows` lists windows; it finds the socket through `WAYCORE_SOCKET` or `WAYLAND_DISPLAY`. Stop a test instance with `waycorectl quit`.
 - Use smallvil and anvil, in the Smithay repo, as reference code.

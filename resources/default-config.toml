@@ -1,7 +1,7 @@
-# Proxima configuration: reference copy of the defaults.
+# Waycore configuration: reference copy of the defaults.
 #
-# Proxima does NOT read this file. It reads ~/.config/proxima/config.toml
-# (or $XDG_CONFIG_HOME/proxima/config.toml, or `proxima --config <path>`).
+# Waycore does NOT read this file. It reads ~/.config/waycore/config.toml
+# (or $XDG_CONFIG_HOME/waycore/config.toml, or `waycore --config <path>`).
 # Copy this file there and edit it. Every option is optional; the values
 # below are the defaults. The startup log says which file was loaded.
 
@@ -74,7 +74,7 @@ accel_speed = 0.0           # -1.0 (slow) to 1.0 (fast)
 natural_scroll = false
 accel_speed = 0.0
 
-# Monitors, by connector name (`proximactl outputs` lists them). All optional;
+# Monitors, by connector name (`waycorectl outputs` lists them). All optional;
 # unlisted monitors use their preferred mode, scale 1, left to right.
 # Applied live when you save this file.
 #

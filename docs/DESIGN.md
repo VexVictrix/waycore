@@ -1,14 +1,16 @@
-# Proxima — Design Document & Implementation Plan
+# Waycore — Design Document & Implementation Plan
+
+*Renamed from Proxima on Dec 4, 2026. Waycore is meant as a foundation for desktop environments; Waydesk (on purple-gfx) is the first.*
 
 Nov 27, 2026 · Jaden Martin
 
 > Exported from the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk), which has the diagrams. If the two disagree, update this file.
 
-Proxima is a modular, permissive Wayland compositor written in Rust on Smithay. Its core stays small; the shell, window management and decorations are plugins on a public API. The MVP boots into a terminal (gnome-terminal) inside a working D-Bus session, from which any other app can be launched.
+Waycore is a modular, permissive Wayland compositor written in Rust on Smithay. Its core stays small; the shell, window management and decorations are plugins on a public API. The MVP boots into a terminal (gnome-terminal) inside a working D-Bus session, from which any other app can be launched.
 
 ## 1. Wayland primer
 
-On Wayland, the compositor *is* the display server: it owns the screen, owns the input devices, and decides where every window goes. Under X11 those were three separate programs (X server, window manager, compositor); Proxima will be all three in one process.
+On Wayland, the compositor *is* the display server: it owns the screen, owns the input devices, and decides where every window goes. Under X11 those were three separate programs (X server, window manager, compositor); Waycore will be all three in one process.
 
 ### Who talks to whom
 
@@ -20,27 +22,27 @@ On Wayland, the compositor *is* the display server: it owns the screen, owns the
 
 1. **Socket.** The compositor listens on a Unix socket, usually `$XDG_RUNTIME_DIR/wayland-1`. Clients find it through the `WAYLAND_DISPLAY` environment variable.
 2. **Objects, requests, events.** Everything is an object with an interface (`wl_surface`, `xdg_toplevel`, `wl_pointer`). Clients send *requests* to objects ("attach this buffer"); the compositor sends *events* back ("the pointer entered you at 10,20"). Interfaces are defined in XML files; Smithay generates Rust types from them.
-3. **Globals.** On connect, the client asks `wl_registry` what the compositor supports. Each supported protocol is advertised as a *global*. If Proxima doesn't advertise a protocol, apps simply can't use that feature — this is the main lever for "permissive vs locked down".
+3. **Globals.** On connect, the client asks `wl_registry` what the compositor supports. Each supported protocol is advertised as a *global*. If Waycore doesn't advertise a protocol, apps simply can't use that feature — this is the main lever for "permissive vs locked down".
 4. **Surfaces, buffers, commit.** A `wl_surface` is a rectangle of pixels with no meaning yet. The client attaches a buffer (shared memory via `wl_shm`, or a GPU buffer via `linux-dmabuf`), marks damage, then calls `commit`. State is double-buffered: nothing changes until commit, so frames are never half-drawn.
 5. **Roles.** A surface becomes something by getting a role: an app window (`xdg_toplevel`), a menu (`xdg_popup`), a child piece (`wl_subsurface`), a cursor, or a panel (`zwlr_layer_surface_v1`). Window management is mostly reacting to roles.
 
 ### One frame, start to finish
 
 1. The client draws into a buffer, attaches it to its surface and commits.
-2. Proxima's Smithay handlers record the new state; the surface is marked damaged.
-3. When the monitor is ready for a new frame (vblank), Proxima renders all visible surfaces with OpenGL ES into a GPU buffer.
+2. Waycore's Smithay handlers record the new state; the surface is marked damaged.
+3. When the monitor is ready for a new frame (vblank), Waycore renders all visible surfaces with OpenGL ES into a GPU buffer.
 4. That buffer is handed to KMS with a *page flip*; the monitor shows it at the next refresh.
-5. Proxima sends a `wl_surface.frame` callback so the client knows it may draw the next frame. This throttles apps to the refresh rate.
+5. Waycore sends a `wl_surface.frame` callback so the client knows it may draw the next frame. This throttles apps to the refresh rate.
 
-Input runs the other way: kernel evdev → libinput → Proxima decides focus → `wl_keyboard` / `wl_pointer` events to one client. Clients cannot see or inject input into each other unless the compositor offers a protocol that allows it — Wayland's security model lives entirely in the compositor's choices.
+Input runs the other way: kernel evdev → libinput → Waycore decides focus → `wl_keyboard` / `wl_pointer` events to one client. Clients cannot see or inject input into each other unless the compositor offers a protocol that allows it — Wayland's security model lives entirely in the compositor's choices.
 
 *Diagram: frame and input pipeline · one compositor between apps and hardware. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
 
-Everything an app shows passes through Proxima on the way down; everything you type passes through Proxima on the way up.
+Everything an app shows passes through Waycore on the way down; everything you type passes through Waycore on the way up.
 
 ## 2. Goals, non-goals, principles
 
-The MVP is done when Proxima, started from a login manager or a TTY, opens gnome-terminal and every app launched from that terminal works: native Wayland apps, GTK/Qt apps that need D-Bus, and (stretch) X11 apps through XWayland.
+The MVP is done when Waycore, started from a login manager or a TTY, opens gnome-terminal and every app launched from that terminal works: native Wayland apps, GTK/Qt apps that need D-Bus, and (stretch) X11 apps through XWayland.
 
 ### MVP goals
 
@@ -62,20 +64,20 @@ The MVP is done when Proxima, started from a login manager or a TTY, opens gnome
 
 1. **Mechanism in the core, policy in plugins.** The core knows *how* to place a window; a plugin decides *where*. Every built-in behaviour ships as a plugin using the public API, so the API is never second-class.
 2. **Everything is a command.** Keybindings, IPC, D-Bus, and plugins all trigger the same `Command` enum. One feature added to the enum is instantly scriptable from every entry point.
-3. **Permissive by default.** Proxima advertises powerful protocols (layer-shell, screencopy, foreign-toplevel, virtual keyboard/pointer, data-control) to all clients, so third-party tools like Waybar, grim, wl-clipboard and wtype just work. A permissions plugin can tighten this later.
+3. **Permissive by default.** Waycore advertises powerful protocols (layer-shell, screencopy, foreign-toplevel, virtual keyboard/pointer, data-control) to all clients, so third-party tools like Waybar, grim, wl-clipboard and wtype just work. A permissions plugin can tighten this later.
 4. **Nothing crashes the session.** A failing plugin is disabled and logged, never fatal. A misbehaving client is disconnected, never fatal.
 5. **Lean on Smithay.** Use Smithay's helpers (`desktop::Space`, `Window`, `PopupManager`, damage tracking) instead of re-writing them; diverge only where plugins need a hook.
 
 ## 3. Architecture at a glance
 
-Proxima is one single-threaded process with four layers: backends talk to hardware, the core speaks Wayland and owns all state, the plugin host decides policy, and API surfaces expose the same commands to the outside.
+Waycore is one single-threaded process with four layers: backends talk to hardware, the core speaks Wayland and owns all state, the plugin host decides policy, and API surfaces expose the same commands to the outside.
 
-- **Backends** — `winit` runs Proxima as a window inside your current desktop (fast iteration, no reboot). `udev` runs it on real hardware: DRM/KMS for monitors, libinput for devices, libseat for permission.
-- **Core** — the calloop event loop, the `Proxima` state struct, Smithay protocol handlers, the window model, input routing and rendering. The core never decides *where* a window goes or *what* a key does; it asks the plugin host.
+- **Backends** — `winit` runs Waycore as a window inside your current desktop (fast iteration, no reboot). `udev` runs it on real hardware: DRM/KMS for monitors, libinput for devices, libseat for permission.
+- **Core** — the calloop event loop, the `Waycore` state struct, Smithay protocol handlers, the window model, input routing and rendering. The core never decides *where* a window goes or *what* a key does; it asks the plugin host.
 - **Plugin host** — holds *role slots* (exactly one window manager, one decorator) and any number of *observers* and *input filters*. Plugins see windows as stable `WindowId`s and change the world only by issuing `Command`s.
-- **API surfaces** — the IPC socket (`proximactl`, scripts), a D-Bus service, and Wayland protocols for shell clients (bars, docks, launchers, wallpapers). All three map onto the same `Command` and `Event` types the plugins use.
+- **API surfaces** — the IPC socket (`waycorectl`, scripts), a D-Bus service, and Wayland protocols for shell clients (bars, docks, launchers, wallpapers). All three map onto the same `Command` and `Event` types the plugins use.
 
-*Diagram: Proxima architecture · API surfaces, core, plugin host, backends. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
+*Diagram: Waycore architecture · API surfaces, core, plugin host, backends. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
 
 Outside callers reach the core through three API surfaces; the core consults the plugin host for every policy decision and drives hardware through a backend.
 
@@ -85,19 +87,19 @@ The core follows the pattern Smithay's own sample compositor, anvil, uses: one s
 
 ### How Smithay is organized
 
-Smithay is a toolkit, not a framework. For each protocol it gives you a `*State` object that creates the global and a `*Handler` trait you implement to react to client requests. A `delegate_*!` macro wires the generated protocol dispatch to your handler. Example: `CompositorState` + `impl CompositorHandler for Proxima` + `delegate_compositor!(Proxima)`.
+Smithay is a toolkit, not a framework. For each protocol it gives you a `*State` object that creates the global and a `*Handler` trait you implement to react to client requests. A `delegate_*!` macro wires the generated protocol dispatch to your handler. Example: `CompositorState` + `impl CompositorHandler for Waycore` + `delegate_compositor!(Waycore)`.
 
 Cargo features select the pieces: `wayland_frontend` (protocol server), `desktop` (`Space`, `Window`, `PopupManager`), `backend_winit`, `backend_drm`, `backend_gbm`, `backend_libinput`, `backend_udev`, `backend_session_libseat`, `renderer_gl` and `xwayland`. System libraries needed: libwayland, libxkbcommon, libudev, libinput, libgbm, libseat, libEGL, libpixman, libdisplay-info, and Xwayland.
 
 ### The event loop
 
-A compositor is a reactor: it sleeps until a file descriptor is ready, handles it, renders if something changed, and sleeps again. Smithay uses **calloop**, where every event source (the Wayland socket, each client connection, libinput, DRM vblank events, timers, the IPC socket) is registered with a callback that receives `&mut Proxima`. Because everything runs on one thread with exclusive access to the state, there are no locks.
+A compositor is a reactor: it sleeps until a file descriptor is ready, handles it, renders if something changed, and sleeps again. Smithay uses **calloop**, where every event source (the Wayland socket, each client connection, libinput, DRM vblank events, timers, the IPC socket) is registered with a callback that receives `&mut Waycore`. Because everything runs on one thread with exclusive access to the state, there are no locks.
 
 ```rust
 fn main() -> anyhow::Result<()> {
-    let mut event_loop: EventLoop<'static, Proxima> = EventLoop::try_new()?;
-    let display: Display<Proxima> = Display::new()?;
-    let mut state = Proxima::new(&mut event_loop, display)?; // creates all globals
+    let mut event_loop: EventLoop<'static, Waycore> = EventLoop::try_new()?;
+    let display: Display<Waycore> = Display::new()?;
+    let mut state = Waycore::new(&mut event_loop, display)?; // creates all globals
 
     backend::init(&mut event_loop, &mut state)?;  // winit or udev, chosen at startup
     session::export_environment(&state)?;         // WAYLAND_DISPLAY -> D-Bus + systemd (section 8)
@@ -119,9 +121,9 @@ The Wayland socket is a `ListeningSocketSource::new_auto()` (picks the first fre
 ### The state struct
 
 ```rust
-pub struct Proxima {
+pub struct Waycore {
     pub display_handle: DisplayHandle,
-    pub loop_handle: LoopHandle<'static, Proxima>,
+    pub loop_handle: LoopHandle<'static, Waycore>,
     pub loop_signal: LoopSignal,          // used by Command::Quit
 
     // One Smithay state object per advertised global
@@ -132,18 +134,18 @@ pub struct Proxima {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     pub output_manager_state: OutputManagerState,
-    pub seat_state: SeatState<Proxima>,
+    pub seat_state: SeatState<Waycore>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub xdg_activation_state: XdgActivationState,
 
     // Desktop model
-    pub seat: Seat<Proxima>,
+    pub seat: Seat<Waycore>,
     pub space: Space<Window>,             // windows placed in one global coordinate plane
     pub popups: PopupManager,
     pub windows: WindowRegistry,          // WindowId -> metadata the API exposes
 
-    // Proxima-specific
+    // Waycore-specific
     pub backend: Backend,                 // enum { Winit(WinitData), Udev(UdevData) }
     pub plugins: PluginHost,
     pub commands: VecDeque<Command>,
@@ -153,7 +155,7 @@ pub struct Proxima {
 
 ### Handlers the MVP implements
 
-| Handler trait | Called when | What Proxima does |
+| Handler trait | Called when | What Waycore does |
 | --- | --- | --- |
 | `CompositorHandler` | a surface commits | import the buffer (`on_commit_buffer_handler`), map new windows, handle popup and layer commits |
 | `XdgShellHandler` | a window or popup is created, asks to move/resize/maximize | create `Window`, ask the WM plugin for a placement, send the first `configure` |
@@ -167,7 +169,7 @@ pub struct Proxima {
 
 ### Windows and coordinates
 
-Smithay's `Space<Window>` stores every mapped window at a position in one global "logical" coordinate plane; each monitor (`Output`) is also mapped into that plane. `space.element_under(point)` does hit-testing; `space.map_element(window, loc, activate)` places a window. Proxima wraps this in a `WindowRegistry` that assigns each window a stable `WindowId(u64)` plus metadata (app\_id, title, decoration mode, owning plugin data). Plugins and IPC only ever see `WindowId`s, never Smithay types, so the public API stays stable when Smithay changes.
+Smithay's `Space<Window>` stores every mapped window at a position in one global "logical" coordinate plane; each monitor (`Output`) is also mapped into that plane. `space.element_under(point)` does hit-testing; `space.map_element(window, loc, activate)` places a window. Waycore wraps this in a `WindowRegistry` that assigns each window a stable `WindowId(u64)` plus metadata (app\_id, title, decoration mode, owning plugin data). Plugins and IPC only ever see `WindowId`s, never Smithay types, so the public API stays stable when Smithay changes.
 
 **Configure handshake.** A client never resizes itself. The compositor sends `xdg_toplevel.configure(width, height, states)` (states: activated, maximized, fullscreen, resizing, tiled…), the client redraws at that size, acks, and commits. Until that commit lands, the old size is on screen. Window managers must expect this lag.
 
@@ -183,21 +185,21 @@ Focus targets are enums (`KeyboardFocusTarget`, `PointerFocusTarget`) over Windo
 
 ### Rendering
 
-Once per vblank per output, Proxima collects *render elements* in back-to-front order, lets Smithay compute which pixels changed (damage), and draws only those with the GLES renderer:
+Once per vblank per output, Waycore collects *render elements* in back-to-front order, lets Smithay compute which pixels changed (damage), and draws only those with the GLES renderer:
 
 1. Layer-shell `background` and `bottom` surfaces
 2. Windows from the `Space`, each with its decoration elements behind or around it
 3. Layer-shell `top` and `overlay` surfaces
 4. The cursor (client cursor surface, or a themed xcursor image)
 
-A `render_elements!` macro defines one `ProximaRenderElement` enum over the element types (surfaces, solid colours, textures for decorations and cursor). Nested, `OutputDamageTracker` renders into the winit window. On hardware, `DrmCompositor` does the same into GBM buffers and can put the cursor or a fullscreen window directly on a hardware plane. After rendering, Proxima calls `send_frame` on each visible surface so clients draw their next frame.
+A `render_elements!` macro defines one `WaycoreRenderElement` enum over the element types (surfaces, solid colours, textures for decorations and cursor). Nested, `OutputDamageTracker` renders into the winit window. On hardware, `DrmCompositor` does the same into GBM buffers and can put the cursor or a fullscreen window directly on a hardware plane. After rendering, Waycore calls `send_frame` on each visible surface so clients draw their next frame.
 
 ### Backends
 
 - **winit (development).** `winit::init::<GlesRenderer>()` returns a window plus renderer; input arrives as winit events. One fake output matches the window size.
 - **udev (hardware).** `LibSeatSession::new()` obtains device access from logind or seatd. `UdevBackend` enumerates GPUs and watches hot-plug. Per GPU: open via the session, create `DrmDevice`, `GbmDevice`, an EGL display, a `GlesRenderer`, and per connected monitor a `DrmCompositor` on a free CRTC. Input: `Libinput::new_with_udev(LibinputSessionInterface::from(session))` + `udev_assign_seat`, wrapped in `LibinputInputBackend`. Session pause/activate events handle VT switching (Ctrl+Alt+F2).
 - **Reference code.** anvil (full-featured) and smallvil (minimal) in the Smithay repo are the best study material; read smallvil first.
-- **As built in M4.** `proxima` picks the backend itself: nested when `WAYLAND_DISPLAY` or `DISPLAY` is set, hardware otherwise; `--backend winit|udev` overrides. The udev backend drives monitors from the primary GPU only, with a plain `GlesRenderer` (no `MultiRenderer`); hybrid laptops whose external ports hang off a second GPU are post-MVP. It renders only when something changed: a monitor with a queued frame waits for that frame's vblank before drawing the next, and when a redraw had no damage, waiting clients get their frame callback one refresh later (so a client committing nothing can't spin the loop). Scan-out uses 8-bit formats; overlay planes are disabled on NVIDIA, as in anvil. Monitor plug and unplug come from udev "changed" events and `DrmScanner`. Decorations are rasterized at the highest scale of the monitors a window is on, so they stay sharp on HiDPI screens.
+- **As built in M4.** `waycore` picks the backend itself: nested when `WAYLAND_DISPLAY` or `DISPLAY` is set, hardware otherwise; `--backend winit|udev` overrides. The udev backend drives monitors from the primary GPU only, with a plain `GlesRenderer` (no `MultiRenderer`); hybrid laptops whose external ports hang off a second GPU are post-MVP. It renders only when something changed: a monitor with a queued frame waits for that frame's vblank before drawing the next, and when a redraw had no damage, waiting clients get their frame callback one refresh later (so a client committing nothing can't spin the loop). Scan-out uses 8-bit formats; overlay planes are disabled on NVIDIA, as in anvil. Monitor plug and unplug come from udev "changed" events and `DrmScanner`. Decorations are rasterized at the highest scale of the monitors a window is on, so they stay sharp on HiDPI screens.
 
 ## 5. Plugin system
 
@@ -207,7 +209,7 @@ Recommendation: three tiers that share one API. The MVP ships tier 1 (compiled-i
 
 | Approach | How it works | Strengths | Weaknesses |
 | --- | --- | --- | --- |
-| Compiled-in Rust traits | Plugins are crates linked into the binary, enabled in config | Zero overhead, full type safety, easy to debug | Adding a plugin means rebuilding Proxima |
+| Compiled-in Rust traits | Plugins are crates linked into the binary, enabled in config | Zero overhead, full type safety, easy to debug | Adding a plugin means rebuilding Waycore |
 | Rust dynamic libraries (`libloading`, `abi_stable`) | `.so` files loaded at runtime | Native speed | Rust has no stable ABI: plugins must match the exact compiler and crate versions; one panic or segfault kills the session |
 | WebAssembly components (`wasmtime` + WIT) | `.wasm` files run in a sandbox; the API is defined in a WIT interface file | Crash- and memory-isolated, hot-reloadable, stable ABI, any language (Rust, C, Zig, Go, JS) | Calls cost microseconds, not nanoseconds; plugins can't touch the GPU directly |
 | Embedded scripting (Lua via `mlua`, or Rhai) | Scripts call bound functions, AwesomeWM-style | Very approachable config-as-code | Another language to bind and document; weaker typing; slow for heavy logic |
@@ -217,10 +219,10 @@ Recommendation: three tiers that share one API. The MVP ships tier 1 (compiled-i
 ### The tiers
 
 1. **Tier 1 — in-process Rust (MVP).** A `Plugin` trait plus role traits (`WindowManager`, `Decorator`, `InputFilter`). Built-ins live in `crates/plugins/*` and are selected in config. This is where the API is designed and dog-fooded.
-2. **Tier 2 — WASM components (post-MVP).** The same API, written once as WIT, hosted by `wasmtime`. Plugins load from `~/.config/proxima/plugins/*.wasm`, run with fuel/epoch limits so a hung plugin is interrupted, and are disabled on a trap instead of crashing the session. This is how third parties write window managers and decorations without rebuilding Proxima.
+2. **Tier 2 — WASM components (post-MVP).** The same API, written once as WIT, hosted by `wasmtime`. Plugins load from `~/.config/waycore/plugins/*.wasm`, run with fuel/epoch limits so a hung plugin is interrupted, and are disabled on a trap instead of crashing the session. This is how third parties write window managers and decorations without rebuilding Waycore.
 3. **Tier 3 — out-of-process.** The *shell* (panels, docks, launchers, wallpaper, notifications, lock screen) is made of ordinary Wayland clients using layer-shell, foreign-toplevel and workspace protocols. Scripts and daemons use the IPC socket or D-Bus. Nothing here can stall a frame.
 
-**Why the shell is not an in-process plugin.** A shell draws lots of UI (text, icons, menus). Writing that inside the compositor means re-inventing a toolkit. As a separate client it can use GTK4 (`gtk4-layer-shell`), Qt, or Rust (`smithay-client-toolkit`, iced), and a crash only restarts the bar. Proxima's job is to give such clients more power than other compositors do, via extra protocols (section 9) and a Proxima-specific protocol for anything missing.
+**Why the shell is not an in-process plugin.** A shell draws lots of UI (text, icons, menus). Writing that inside the compositor means re-inventing a toolkit. As a separate client it can use GTK4 (`gtk4-layer-shell`), Qt, or Rust (`smithay-client-toolkit`, iced), and a crash only restarts the bar. Waycore's job is to give such clients more power than other compositors do, via extra protocols (section 9) and a Waycore-specific protocol for anything missing.
 
 **What plugins must never do.** Block. Every hook runs on the compositor thread inside the frame budget (16.6 ms at 60 Hz, 6.9 ms at 144 Hz). Hooks get a time budget; slow work goes to `Context::spawn_task` or an external process.
 
@@ -313,15 +315,15 @@ M3 implements everything above except `SetOutputConfig` (added in M4), `SetKeyma
 
 ### External API (tier 3)
 
-- **IPC socket** at `$XDG_RUNTIME_DIR/proxima-$WAYLAND_DISPLAY.sock`, newline-delimited JSON. Requests: `{"command":{"spawn":{"cmd":["nautilus"]}}}`, `{"query":"windows"}`, `{"subscribe":["window_opened","focus_changed"]}`. A small `proximactl` CLI wraps it. Path is exported as `PROXIMA_SOCKET`. Queries: `windows`, `outputs`, `focused`, `plugins`, `version`. Events carry their name in `"type"`. A client whose socket buffer is full is disconnected: the compositor never waits for IPC. For debugging, `{"screenshot":"/abs/path.png"}` (`proximactl screenshot`) renders the next frame offscreen and saves it; it is not a substitute for the screencopy protocol.
-- **D-Bus service** `org.proxima.Compositor` on the session bus (via `zbus`): methods mirror commands, signals mirror events. Lets GNOME-style apps and scripts in any language integrate without a custom client. Post-MVP.
-- **Wayland protocols** for shell clients (section 9), plus a `proxima_shell_v1` protocol for privileged extras we add later.
+- **IPC socket** at `$XDG_RUNTIME_DIR/waycore-$WAYLAND_DISPLAY.sock`, newline-delimited JSON. Requests: `{"command":{"spawn":{"cmd":["nautilus"]}}}`, `{"query":"windows"}`, `{"subscribe":["window_opened","focus_changed"]}`. A small `waycorectl` CLI wraps it. Path is exported as `WAYCORE_SOCKET`. Queries: `windows`, `outputs`, `focused`, `plugins`, `version`. Events carry their name in `"type"`. A client whose socket buffer is full is disconnected: the compositor never waits for IPC. For debugging, `{"screenshot":"/abs/path.png"}` (`waycorectl screenshot`) renders the next frame offscreen and saves it; it is not a substitute for the screencopy protocol.
+- **D-Bus service** `org.waycore.Compositor` on the session bus (via `zbus`): methods mirror commands, signals mirror events. Lets GNOME-style apps and scripts in any language integrate without a custom client. Post-MVP.
+- **Wayland protocols** for shell clients (section 9), plus a `waycore_shell_v1` protocol for privileged extras we add later.
 
-**Versioning.** The API crate (`proxima-plugin-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
+**Versioning.** The API crate (`waycore-plugin-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
 
 ## 7. Window decorations
 
-Proxima draws server-side decorations (SSD) for every client that accepts them, using a `Decorator` plugin; clients that insist on drawing their own (CSD) are left alone. Decorations are compositor-drawn primitives, not a separate client.
+Waycore draws server-side decorations (SSD) for every client that accepts them, using a `Decorator` plugin; clients that insist on drawing their own (CSD) are left alone. Decorations are compositor-drawn primitives, not a separate client.
 
 ### CSD vs SSD, briefly
 
@@ -346,7 +348,7 @@ Proxima draws server-side decorations (SSD) for every client that accepts them, 
 
 ## 8. Session startup and D-Bus
 
-gnome-terminal works only if the D-Bus session bus knows Proxima's `WAYLAND_DISPLAY`. Proxima must push its environment into the bus's activation environment (and systemd's) before launching anything; this is the single most common reason gnome-terminal fails on new compositors.
+gnome-terminal works only if the D-Bus session bus knows Waycore's `WAYLAND_DISPLAY`. Waycore must push its environment into the bus's activation environment (and systemd's) before launching anything; this is the single most common reason gnome-terminal fails on new compositors.
 
 ### What D-Bus is
 
@@ -358,43 +360,43 @@ D-Bus is a message bus for local IPC. Programs connect to a bus daemon (dbus-dae
 
 ### Why gnome-terminal is the hard case
 
-`gnome-terminal` is only a launcher. It asks the session bus for `org.gnome.Terminal`; the bus activates `gnome-terminal-server` through systemd. That server is a child of systemd, not of Proxima, so it does not inherit Proxima's environment. Without `WAYLAND_DISPLAY` it cannot find the compositor and exits ("Process org.gnome.Terminal exited with status 10"). Sway users hit this and fixed it with `dbus-update-activation-environment WAYLAND_DISPLAY` ([Guix bug 52031](https://issues.guix.gnu.org/52031)). Proxima does the equivalent itself.
+`gnome-terminal` is only a launcher. It asks the session bus for `org.gnome.Terminal`; the bus activates `gnome-terminal-server` through systemd. That server is a child of systemd, not of Waycore, so it does not inherit Waycore's environment. Without `WAYLAND_DISPLAY` it cannot find the compositor and exits ("Process org.gnome.Terminal exited with status 10"). Sway users hit this and fixed it with `dbus-update-activation-environment WAYLAND_DISPLAY` ([Guix bug 52031](https://issues.guix.gnu.org/52031)). Waycore does the equivalent itself.
 
 ### Startup sequence
 
-1. **Launch.** A login manager (GDM, SDDM, greetd) starts Proxima from `/usr/share/wayland-sessions/proxima.desktop`, or you run it from a TTY. With systemd-logind, `XDG_RUNTIME_DIR` exists and the user's session bus is already running. On a TTY without one (non-systemd distros), launch via `dbus-run-session proxima`. Proxima checks for `DBUS_SESSION_BUS_ADDRESS` (or `$XDG_RUNTIME_DIR/bus`) and warns loudly if neither exists.
+1. **Launch.** A login manager (GDM, SDDM, greetd) starts Waycore from `/usr/share/wayland-sessions/waycore.desktop`, or you run it from a TTY. With systemd-logind, `XDG_RUNTIME_DIR` exists and the user's session bus is already running. On a TTY without one (non-systemd distros), launch via `dbus-run-session waycore`. Waycore checks for `DBUS_SESSION_BUS_ADDRESS` (or `$XDG_RUNTIME_DIR/bus`) and warns loudly if neither exists.
 2. **Seat and devices.** Open a libseat session; take DRM and input devices.
-3. **Socket.** Create `wayland-N`; set in Proxima's own environment: `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=Proxima`, `XDG_SESSION_DESKTOP=proxima`, `PROXIMA_SOCKET`; later `DISPLAY` when XWayland is up.
+3. **Socket.** Create `wayland-N`; set in Waycore's own environment: `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=Waycore`, `XDG_SESSION_DESKTOP=waycore`, `WAYCORE_SOCKET`; later `DISPLAY` when XWayland is up.
 4. **Export.** Call `org.freedesktop.DBus.UpdateActivationEnvironment` on the session bus and `org.freedesktop.systemd1.Manager.SetEnvironment` on the systemd user manager, both via `zbus` (no subprocesses). This is what `dbus-update-activation-environment --systemd …` does.
-5. **Session target (optional, systemd).** Start `proxima-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
-6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Proxima's environment directly.
-7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session. Logging out sends SIGTERM; Proxima receives SIGTERM, SIGINT and SIGHUP through the event loop and quits cleanly, so this cleanup runs. The signals are blocked before any thread starts (threads inherit the mask, and a thread without it would be killed by the signal's default action), and unblocked again in every spawned app. If `systemd --user` already had any of the variables (another session of the same user, e.g. GNOME on another VT), Proxima remembers those values and restores them on exit instead of unsetting them.
+5. **Session target (optional, systemd).** Start `waycore-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
+6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Waycore's environment directly.
+7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session. Logging out sends SIGTERM; Waycore receives SIGTERM, SIGINT and SIGHUP through the event loop and quits cleanly, so this cleanup runs. The signals are blocked before any thread starts (threads inherit the mask, and a thread without it would be killed by the signal's default action), and unblocked again in every spawned app. If `systemd --user` already had any of the variables (another session of the same user, e.g. GNOME on another VT), Waycore remembers those values and restores them on exit instead of unsetting them.
 
 ### Nested sessions
 
-Nested (winit backend), Proxima shares your desktop's session bus and `systemd --user`. Exporting `WAYLAND_DISPLAY` there would make your real desktop's D-Bus-started apps (gnome-terminal, Nautilus) open inside Proxima. So:
+Nested (winit backend), Waycore shares your desktop's session bus and `systemd --user`. Exporting `WAYLAND_DISPLAY` there would make your real desktop's D-Bus-started apps (gnome-terminal, Nautilus) open inside Waycore. So:
 
 - On real hardware: export to the session bus and to systemd.
 - Nested on the desktop's own bus (`$XDG_RUNTIME_DIR/bus`): export nothing and log a warning. D-Bus-started apps then open on the host.
-- Nested on a private bus: export to that bus only. Run `dbus-run-session cargo run` to test gnome-terminal and friends nested; the bus starts its own `gnome-terminal-server`, portals and so on, all inside Proxima.
+- Nested on a private bus: export to that bus only. Run `dbus-run-session cargo run` to test gnome-terminal and friends nested; the bus starts its own `gnome-terminal-server`, portals and so on, all inside Waycore.
 
-`proxima --config <path>` runs with another config file, e.g. one whose `programs.autostart` starts gnome-terminal.
+`waycore --config <path>` runs with another config file, e.g. one whose `programs.autostart` starts gnome-terminal.
 
 ### Other session pieces apps expect
 
-- **xdg-desktop-portal** — file choosers, dark-mode setting, open-URI, screenshots; used by GTK4, Firefox and every Flatpak. Ship `/usr/share/xdg-desktop-portal/proxima-portals.conf` with `default=gtk`; the portal matches it against `XDG_CURRENT_DESKTOP=Proxima`. Screen-cast portals need screencopy (post-MVP).
+- **xdg-desktop-portal** — file choosers, dark-mode setting, open-URI, screenshots; used by GTK4, Firefox and every Flatpak. Ship `/usr/share/xdg-desktop-portal/waycore-portals.conf` with `default=gtk`; the portal matches it against `XDG_CURRENT_DESKTOP=Waycore`. Screen-cast portals need screencopy (post-MVP).
 - **Accessibility bus (at-spi)** — apps start it on demand over D-Bus; nothing to do.
 - **Secrets (gnome-keyring) and polkit agent** — optional for MVP; recommended via autostart.
-- **XWayland** — Proxima starts Xwayland at startup (Smithay's `XWayland` + `X11Wm`), then exports `DISPLAY` the same way as step 4. Autostart waits until Xwayland is ready (at most 5 s), so X11 programs in it find `DISPLAY`. Changed from "on demand" in M5: Smithay creates the X11 sockets and starts the server in one call, so a lazy start would mean re-implementing its socket setup. `[xwayland] enabled = false` turns it off.
+- **XWayland** — Waycore starts Xwayland at startup (Smithay's `XWayland` + `X11Wm`), then exports `DISPLAY` the same way as step 4. Autostart waits until Xwayland is ready (at most 5 s), so X11 programs in it find `DISPLAY`. Changed from "on demand" in M5: Smithay creates the X11 sockets and starts the server in one call, so a lazy start would mean re-implementing its socket setup. `[xwayland] enabled = false` turns it off.
 
 ### MVP acceptance test
 
-- [ ] Proxima starts from the login manager and opens gnome-terminal automatically
+- [ ] Waycore starts from the login manager and opens gnome-terminal automatically
 - [ ] From that terminal, `nautilus`, `gnome-text-editor`, `firefox` and `gnome-calculator` open as windows
 - [ ] Running `gnome-terminal` again opens a second window (server reused over D-Bus)
 - [ ] Copy in one app, paste in another
 - [ ] A GTK file chooser opens (portal works)
-- [ ] Closing Proxima leaves no stale `WAYLAND_DISPLAY` in `systemctl --user show-environment`
+- [ ] Closing Waycore leaves no stale `WAYLAND_DISPLAY` in `systemctl --user show-environment`
 
 ## 9. Protocol support
 
@@ -432,7 +434,7 @@ The MVP needs about 15 protocols; most have ready-made Smithay helpers. Mileston
 
 ## 10. Implementation plan
 
-Seven milestones take Proxima from an empty window to the MVP. Everything through M3 runs nested inside your current desktop, so you never need to reboot or switch VTs while learning; real hardware arrives at M4. Each milestone ends in a demo you can run.
+Seven milestones take Waycore from an empty window to the MVP. Everything through M3 runs nested inside your current desktop, so you never need to reboot or switch VTs while learning; real hardware arrives at M4. Each milestone ends in a demo you can run.
 
 *Diagram: roadmap · 7 milestones, exit test per gate. See the [live design doc](https://claude.ai/artifact/PSEeppiDwTQg9Gr5hErvLk).*
 
@@ -442,7 +444,7 @@ No dates yet: sizing depends on how much time you have each week, which we can a
 
 Exit: `cargo run` opens a window filled with a solid colour and quits on Escape.
 
-- [x] Cargo workspace with the crates from section 11; Smithay pinned to a git revision (`46643d2`, 2026-11-26). Later-milestone crates are empty stubs; `proximactl` is outside `default-members`, so use `--workspace` to build it
+- [x] Cargo workspace with the crates from section 11; Smithay pinned to a git revision (`46643d2`, 2026-11-26). Later-milestone crates are empty stubs; `waycorectl` is outside `default-members`, so use `--workspace` to build it
 - [x] `tracing` + `tracing-subscriber` logging, `RUST_LOG` filters
 - [x] calloop `EventLoop`, `Display`, `ListeningSocketSource`, `ClientState`
 - [x] winit backend: window, `GlesRenderer`, `OutputDamageTracker`, clear colour
@@ -450,7 +452,7 @@ Exit: `cargo run` opens a window filled with a solid colour and quits on Escape.
 
 ### M1 — First windows
 
-Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Proxima, takes keyboard input, and can be moved with Super+drag.
+Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Waycore, takes keyboard input, and can be moved with Super+drag.
 
 - [x] Globals: compositor, subcompositor, shm, xdg-shell, seat, output (+ xdg-output). Also `wl_data_device_manager` (clipboard, drag-and-drop), pulled forward from M2 because foot refuses to start without it
 - [x] `CompositorHandler::commit`: buffer import, initial configure, map on first commit
@@ -458,18 +460,18 @@ Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Proxi
 - [x] Keyboard (xkbcommon keymap from config) and pointer; click-to-focus; raise on focus
 - [x] `MoveSurfaceGrab`, `ResizeSurfaceGrab`; honour `xdg_toplevel.move/resize` requests. Also Mod+right-drag resizes from the nearest corner
 - [x] Client cursor surfaces + a default xcursor theme image
-- [x] Hard-coded keybinds: Mod+Enter spawns terminal, Mod+Q closes, Mod+Shift+E quits. They already go through `Command` (`proxima-plugin-api` has a first `WindowId` + `Command`)
+- [x] Hard-coded keybinds: Mod+Enter spawns terminal, Mod+Q closes, Mod+Shift+E quits. They already go through `Command` (`waycore-plugin-api` has a first `WindowId` + `Command`)
 
 **Mod key.** Mod is Super on real hardware and Alt when nested (winit backend), as in niri: host desktops keep Super combos and Super+drag for themselves (GNOME moves its own windows with Super+drag). Escape no longer quits; it goes to clients.
 
-**Config (early slice).** `proxima-config` already loads `~/.config/proxima/config.toml` with `[programs] terminal` and `[input.keyboard]` (xkb layout, variant, options, repeat). A missing or invalid file falls back to defaults with a logged error. Live reload remains M3. `resources/default-config.toml` documents every option.
+**Config (early slice).** `waycore-config` already loads `~/.config/waycore/config.toml` with `[programs] terminal` and `[input.keyboard]` (xkb layout, variant, options, repeat). A missing or invalid file falls back to defaults with a logged error. Live reload remains M3. `resources/default-config.toml` documents every option.
 
 ### M2 — Session, D-Bus and real apps
 
 Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-editor launch; copy/paste works between them.
 
 - [x] Environment setup and export over D-Bus and systemd with `zbus` (section 8). Nested runs export only to a private bus, never to the host's bus or systemd (see "Nested sessions" in section 8)
-- [x] `Command::Spawn` with proper process handling: setsid, double fork (init reaps the program, no reaper threads), Proxima's env plus the session variables; `programs.autostart` in config
+- [x] `Command::Spawn` with proper process handling: setsid, double fork (init reaps the program, no reaper threads), Waycore's env plus the session variables; `programs.autostart` in config
 - [x] Clipboard and drag-and-drop (`wl_data_device_manager`, since M1); primary selection only with `[clipboard] primary_selection = true`, otherwise the global isn't created (verified with foot). Copy/paste between two apps still to be checked by hand
 - [x] linux-dmabuf v4 with feedback (render node from the EGL device; falls back to v3), viewporter
 - [x] xdg-activation: tokens only for the client with the latest keyboard/pointer enter, valid 10 s
@@ -484,12 +486,12 @@ Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-edi
 
 Exit: the window manager, decorations and keybindings are built-in plugins selected in `config.toml`; swapping `wm = "floating"` for a toy `wm = "cascade"` changes placement without touching core code. ✓ (verified nested: saving the config switched placement live, and `decorator = "none"` handed title bars back to the apps)
 
-- [x] `proxima-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context` (API 0.1; see "As built in M3" in section 6)
-- [x] `PluginHost` (`proxima-plugin-host`): role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin. A missing WM falls back to top-left placement; a missing decorator means every app draws its own
+- [x] `waycore-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context` (API 0.1; see "As built in M3" in section 6)
+- [x] `PluginHost` (`waycore-plugin-host`): role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin. A missing WM falls back to top-left placement; a missing decorator means every app draws its own
 - [x] Move existing logic into plugins: `wm-floating` (`floating`, plus the toy `cascade`), `keybinds` (bindings from `[plugin.keybinds.bind]`, and Mod+drag), `deco-basic`
 - [x] xdg-decoration negotiation; decoration rendering and hit regions (section 7)
-- [x] Config loading (serde) with live reload on file change (`notify` crate). Plugins restart with the new config; keyboard layout and repeat apply live; a broken file is reported and ignored. `[plugins]` picks plugins, `[plugin.<name>]` is each plugin's own table. Mod+Shift+R and `proximactl reload` reload by hand
-- [x] IPC socket + `proximactl` (spawn, list windows, focus, close, kill, maximize, subscribe, plus `screenshot` for debugging)
+- [x] Config loading (serde) with live reload on file change (`notify` crate). Plugins restart with the new config; keyboard layout and repeat apply live; a broken file is reported and ignored. `[plugins]` picks plugins, `[plugin.<name>]` is each plugin's own table. Mod+Shift+R and `waycorectl reload` reload by hand
+- [x] IPC socket + `waycorectl` (spawn, list windows, focus, close, kill, maximize, subscribe, plus `screenshot` for debugging)
 
 **Fixed along the way.** Windows are now mapped when their first buffer arrives (not when the toplevel is created), so the WM knows their size when placing them. A killed client's windows are cleaned up at once: wayland-server only runs a dead client's destructors during a dispatch, so the core dispatches that client itself after `Kill`. On NVIDIA, reading pixels back from the winit window's EGL surface broke the surface, so screenshots render offscreen.
 
@@ -497,19 +499,19 @@ Exit: the window manager, decorations and keybindings are built-in plugins selec
 
 ### M4 — Real hardware
 
-Exit: choose "Proxima" in GDM/SDDM, log in, land in Proxima with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works. **Not yet verified:** the code is complete and builds, but it has only been run nested. It needs a test from a TTY and from GDM (see "Trying it on hardware" below).
+Exit: choose "Waycore" in GDM/SDDM, log in, land in Waycore with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works. **Not yet verified:** the code is complete and builds, but it has only been run nested. It needs a test from a TTY and from GDM (see "Trying it on hardware" below).
 
 - [x] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer` (`backend/udev.rs`; primary GPU only)
 - [x] `DrmCompositor` per connector (via `DrmOutputManager`); mode selection (config, else the monitor's preferred mode); hot-plug of monitors
 - [x] libinput backend; seat assignment; touchpad settings (tap, natural scroll, disable-while-typing, speed) and mouse settings from `[input.touchpad]` / `[input.mouse]`, re-applied on reload. Keyboard LEDs follow Caps Lock / Num Lock. Relative pointer motion is clamped to the monitors and also sent as raw motion (`relative_motion`) for games
 - [x] VT switching: pause/resume on session events; Ctrl+Alt+F1...F12 is handled by the core before any plugin, so no plugin can lock you in
 - [x] Output layout and scale from config (`[output."DP-1"]`: `mode`, `position`, `scale`, `transform`; unlisted monitors go left to right in name order), applied live on reload; `SetOutputConfig` command (overrides last until the next reload). Checked nested: scale 2 applied live
-- [x] `proxima.desktop` session file; `proxima-session` wrapper script (starts `dbus-run-session` when there's no session bus); `proxima-session.target`, started after the environment export and stopped on exit; `resources/install.sh`
-- [x] Crash safety net: every panic is logged with a backtrace; on hardware the log goes to `$XDG_STATE_HOME/proxima/proxima.log` (previous run: `proxima.log.old`). The VT is restored by logind/seatd when Proxima exits, even by panicking. SIGTERM/SIGINT/SIGHUP quit cleanly (verified nested)
+- [x] `waycore.desktop` session file; `waycore-session` wrapper script (starts `dbus-run-session` when there's no session bus); `waycore-session.target`, started after the environment export and stopped on exit; `resources/install.sh`
+- [x] Crash safety net: every panic is logged with a backtrace; on hardware the log goes to `$XDG_STATE_HOME/waycore/waycore.log` (previous run: `waycore.log.old`). The VT is restored by logind/seatd when Waycore exits, even by panicking. SIGTERM/SIGINT/SIGHUP quit cleanly (verified nested)
 
 **Also in M4.** Middle-click paste toggles live on reload (decision 11): turning it off disables the global and takes primary-selection focus away from every app; turning it on creates a fresh global. Frame callbacks now go only to windows on the monitor that drew (windows on no monitor get them from the first one), so apps on two monitors don't redraw twice as often.
 
-**Trying it on hardware.** Build with `cargo build --release --workspace`. From a TTY (Ctrl+Alt+F3, log in): run `target/release/proxima` (it picks the udev backend when no desktop is running); Ctrl+Alt+F2 (or whichever VT GDM is on) goes back, Super+Shift+E quits. For the login screen: `sudo resources/install.sh`, log out, choose "Proxima". If anything goes wrong, the log is in `~/.local/state/proxima/proxima.log`. NVIDIA's driver needs kernel modesetting (`nvidia-drm.modeset=1`, the default on recent drivers) for GBM; `cat /sys/module/nvidia_drm/parameters/modeset` should say `Y`.
+**Trying it on hardware.** Build with `cargo build --release --workspace`. From a TTY (Ctrl+Alt+F3, log in): run `target/release/waycore` (it picks the udev backend when no desktop is running); Ctrl+Alt+F2 (or whichever VT GDM is on) goes back, Super+Shift+E quits. For the login screen: `sudo resources/install.sh`, log out, choose "Waycore". If anything goes wrong, the log is in `~/.local/state/waycore/waycore.log`. NVIDIA's driver needs kernel modesetting (`nvidia-drm.modeset=1`, the default on recent drivers) for GBM; `cat /sys/module/nvidia_drm/parameters/modeset` should say `Y`.
 
 ### M5 — XWayland
 
@@ -520,7 +522,7 @@ Exit: `xterm`, `xeyes` and Steam run; X11 windows are managed by the same WM plu
 - [x] Unify `Window` (Wayland and X11) behind the `WindowId` registry: same ids, metadata, WM plugin, decorations, events, IPC. `windows.rs` holds the operations that differ per kind (focus target, close, configure, position), so the rest of the core doesn't match on it. X11 apps learn every move (they place their own menus by it)
 - [x] Clipboard bridging between X11 and Wayland via `X11Wm`; X11 apps may read a selection only while one of them is focused. PRIMARY is bridged only with `clipboard.primary_selection = true` (decision 11). Not yet checked by hand (no xclip/wl-clipboard installed)
 
-**Fixed along the way.** Xwayland, started by Smithay, inherited the signals Proxima blocks for the event loop, so it couldn't be stopped with SIGTERM; they're now unblocked on the spawning thread around that call. Exporting the environment a second time (for `DISPLAY`) no longer re-snapshots systemd's previous values with our own.
+**Fixed along the way.** Xwayland, started by Smithay, inherited the signals Waycore blocks for the event loop, so it couldn't be stopped with SIGTERM; they're now unblocked on the spawning thread around that call. Exporting the environment a second time (for `DISPLAY`) no longer re-snapshots systemd's previous values with our own.
 
 **Known limits.** `Kill` on an X11 window asks it to close instead (its Wayland client is Xwayland itself, shared by every X11 app). Fullscreen requests from X11 apps are ignored until fullscreen exists for Wayland apps too (M6). Xwayland runs at scale 1: on a HiDPI monitor X11 apps are upscaled and blurry.
 
@@ -536,18 +538,18 @@ Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) a
 
 ### After the MVP
 
-WASM plugin host (tier 2) and WIT API; D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so the Proxima shell can replace Waybar and fuzzel.
+WASM plugin host (tier 2) and WIT API; D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so Waydesk can replace Waybar and fuzzel.
 
 ## 11. Repository layout
 
 A Cargo workspace keeps the public API crate free of Smithay types, so plugins never break when Smithay changes.
 
 ```
-proxima/
+waycore/
 ├── Cargo.toml                 # workspace; smithay pinned by git rev
-├── proxima/                   # the binary: main.rs, CLI flags, backend selection
+├── waycore/                   # the binary: main.rs, CLI flags, backend selection
 ├── crates/
-│   ├── proxima-core/          # Proxima state, Smithay handlers, input, rendering, WindowRegistry
+│   ├── waycore-core/          # Waycore state, Smithay handlers, input, rendering, WindowRegistry
 │   │   ├── src/backend/       # winit.rs (nested), udev.rs (hardware: DRM, libinput, libseat)
 │   │   ├── src/outputs.rs     # monitor layout, mode, scale, rotation from config
 │   │   ├── src/handlers/      # one file per protocol: compositor.rs, xdg_shell.rs, ...
@@ -563,23 +565,23 @@ proxima/
 │   │   ├── src/windows.rs     # operations shared by Wayland and X11 windows
 │   │   ├── src/focus.rs       # keyboard focus target: a surface or an X11 window
 │   │   └── src/xwayland.rs    # Xwayland, X11Wm callbacks, clipboard bridging
-│   ├── proxima-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
-│   ├── proxima-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
-│   ├── proxima-ipc/           # JSON schema shared by the core's socket server and proximactl
-│   └── proxima-config/        # serde config types, file watching
+│   ├── waycore-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
+│   ├── waycore-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
+│   ├── waycore-ipc/           # JSON schema shared by the core's socket server and waycorectl
+│   └── waycore-config/        # serde config types, file watching
 ├── plugins/
 │   ├── wm-floating/
 │   ├── deco-basic/
 │   └── keybinds/
-├── proximactl/                # CLI client for the IPC socket
-├── protocols/                 # proxima-shell-v1.xml (later)
-├── wit/                       # proxima.wit for WASM plugins (later)
+├── waycorectl/                # CLI client for the IPC socket
+├── protocols/                 # waycore-shell-v1.xml (later)
+├── wit/                       # waycore.wit for WASM plugins (later)
 ├── resources/
-│   ├── proxima.desktop        # -> /usr/share/wayland-sessions/
-│   ├── proxima-session        # wrapper script
-│   ├── proxima-session.target # systemd user target
+│   ├── waycore.desktop        # -> /usr/share/wayland-sessions/
+│   ├── waycore-session        # wrapper script
+│   ├── waycore-session.target # systemd user target
 │   ├── install.sh             # installs binaries, session file and target
-│   ├── proxima-portals.conf   # -> /usr/share/xdg-desktop-portal/
+│   ├── waycore-portals.conf   # -> /usr/share/xdg-desktop-portal/
 │   └── default-config.toml
 └── docs/
 ```
@@ -593,12 +595,12 @@ All ten are decided. The table records each choice and what it changes in the pl
 | # | Decision | Chosen | What it changes |
 | --- | --- | --- | --- |
 | 1 | Smithay dependency | Pinned git revision of `master` | M0 pins a rev in the workspace `Cargo.toml`; bump deliberately |
-| 2 | Config format | TOML | `proxima-config` uses `serde` + `toml`; no embedded scripting language anywhere |
-| 3 | License | MIT / Apache-2.0 dual | Ship `LICENSE-MIT` and `LICENSE-APACHE`; plugins may use any license |
+| 2 | Config format | TOML | `waycore-config` uses `serde` + `toml`; no embedded scripting language anywhere |
+| 3 | License | MIT / Apache-2.0 dual | Ship `LICENSE-MIT.txt` and `LICENSE-APACHE.txt`; plugins may use any license |
 | 4 | Default window management | Floating | `wm-floating` is the default WM plugin; tiling comes later as a plugin |
 | 5 | XWayland in the MVP | Yes | Stays in M5 |
 | 6 | Tier-2 plugin runtime | WASM components | `wasmtime` + WIT after the MVP; Lua is out |
-| 7 | Shell | Your own shell on Purple (winit, vello, wgpu) | Proxima provides layer-shell, foreign-toplevel and later `proxima_shell_v1`. winit can't create layer surfaces, so Purple needs a second window backend built on `smithay-client-toolkit` that creates a `zwlr_layer_surface_v1` and gives wgpu its `wl_surface` as a raw window handle. Waybar and fuzzel are used only for testing until then |
+| 7 | Shell | Waydesk, your own desktop on Purple / purple-gfx (winit, vello, wgpu), maybe some GTK4 | Waycore provides layer-shell, foreign-toplevel and later `waycore_shell_v1`. winit can't create layer surfaces, so Purple needs a second window backend built on `smithay-client-toolkit` that creates a `zwlr_layer_surface_v1` and gives wgpu its `wl_surface` as a raw window handle. Waybar and fuzzel are used only for testing until then |
 | 8 | Permission model | Fully open | Every global goes to every client; filtering hooks stay in the design for later |
 | 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. wgpu becomes a post-MVP research track (below) |
 | 10 | Init systems | Both systemd and seatd/elogind | libseat for devices; the systemd session target is optional, skipped when systemd isn't present |
@@ -612,7 +614,7 @@ All ten are decided. The table records each choice and what it changes in the pl
 4. **Default window management.** Floating (familiar, simplest) or tiling. *Recommend floating* for the MVP, with a tiling plugin as the first post-MVP proof of the API.
 5. **XWayland in the MVP?** *Recommend yes (M5):* Steam, many games, JetBrains IDEs on older versions and some Electron apps still need it.
 6. **Tier-2 runtime.** WASM components (sandboxed, any language) or Lua (simpler, AwesomeWM-like). *Recommend WASM,* because "permissive" and "plugins can't crash the session" pull in the same direction.
-7. **Shell strategy.** Rely on existing tools (Waybar, fuzzel, mako, swaybg) for the MVP, then build `proxima-shell` later — in Rust (iced or smithay-client-toolkit) or GTK4 + gtk4-layer-shell. *Recommend existing tools first.*
+7. **Shell strategy.** Rely on existing tools (Waybar, fuzzel, mako, swaybg) for the MVP, then build our own shell later — in Rust (iced or smithay-client-toolkit) or GTK4 + gtk4-layer-shell. *Recommend existing tools first.*
 8. **Permission model.** Fully open for the MVP, or a per-client allowlist from day one. *Recommend open,* with the filtering hooks designed in so a permissions plugin can be added without core changes.
 9. **Renderer.** GLES only, or also Pixman (software, for VMs without GPU acceleration). *Recommend GLES first,* Pixman as a fallback in M4 if testing in VMs matters to you.
 10. **Init system support.** systemd-only, or also seatd/elogind distros (Void, Alpine, Gentoo OpenRC). libseat covers both for devices; only the session-target step is systemd-specific. *Recommend supporting both;* it costs little.

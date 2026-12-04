@@ -13,15 +13,15 @@
 //! *Mod* is Super on real hardware and Alt when nested, because host desktops
 //! keep Super for themselves.
 //!
-//! Built-in plugins use only the public `proxima-plugin-api`, never Smithay.
+//! Built-in plugins use only the public `waycore-plugin-api`, never Smithay.
 
 use std::collections::BTreeMap;
 
-use proxima_plugin_api::{
+use serde::Deserialize;
+use waycore_plugin_api::{
     API_VERSION, Command, Context, Edges, Flow, InputFilter, KeyEvent, Modifiers, Plugin, PluginError,
     PluginInfo, PointerEvent, WindowStateChange,
 };
-use serde::Deserialize;
 
 /// What a binding does, as written in config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -254,7 +254,7 @@ impl InputFilter for Keybinds {
 
 #[cfg(test)]
 mod tests {
-    use proxima_plugin_api::{PluginConfig, World};
+    use waycore_plugin_api::{PluginConfig, World};
 
     use super::*;
 
@@ -276,8 +276,8 @@ mod tests {
         let table: toml::Table = toml::from_str(toml_text).unwrap();
         let config = PluginConfig::new(table);
         let world = World {
-            settings: proxima_plugin_api::Settings { nested },
-            focused: Some(proxima_plugin_api::WindowId(7)),
+            settings: waycore_plugin_api::Settings { nested },
+            focused: Some(waycore_plugin_api::WindowId(7)),
             ..Default::default()
         };
         let mut p = Keybinds::default();
@@ -300,7 +300,7 @@ mod tests {
         );
         assert_eq!(
             press(&mut p, &w, &c, key("q", false, true, false)).1,
-            vec![Command::Close(proxima_plugin_api::WindowId(7))]
+            vec![Command::Close(waycore_plugin_api::WindowId(7))]
         );
         assert_eq!(
             press(&mut p, &w, &c, key("e", false, true, true)).1,
@@ -369,13 +369,13 @@ mod tests {
                 ..Default::default()
             },
             position: Default::default(),
-            window: Some(proxima_plugin_api::WindowId(3)),
+            window: Some(waycore_plugin_api::WindowId(3)),
         };
         let flow = p.on_pointer(&mut Context::new(&w, &c, &mut commands), &ev);
         assert_eq!(flow, Flow::Consume);
         assert_eq!(
             commands[0],
-            Command::BeginInteractiveMove(proxima_plugin_api::WindowId(3))
+            Command::BeginInteractiveMove(waycore_plugin_api::WindowId(3))
         );
     }
 }

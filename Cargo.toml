@@ -1,27 +1,27 @@
 [workspace]
 resolver = "3"
 members = [
-    "proxima",
-    "proximactl",
-    "crates/proxima-core",
-    "crates/proxima-plugin-api",
-    "crates/proxima-plugin-host",
-    "crates/proxima-ipc",
-    "crates/proxima-config",
+    "waycore",
+    "waycorectl",
+    "crates/waycore-core",
+    "crates/waycore-plugin-api",
+    "crates/waycore-plugin-host",
+    "crates/waycore-ipc",
+    "crates/waycore-config",
     "plugins/wm-floating",
     "plugins/deco-basic",
     "plugins/keybinds",
 ]
 # What a bare `cargo run` / `cargo build` / `cargo test` uses: everything except
-# proximactl, so `cargo run` starts the compositor. Use `--workspace` to include
-# proximactl, and `cargo run -p proximactl` to run it.
+# waycorectl, so `cargo run` starts the compositor. Use `--workspace` to include
+# waycorectl, and `cargo run -p waycorectl` to run it.
 default-members = [
-    "proxima",
-    "crates/proxima-core",
-    "crates/proxima-plugin-api",
-    "crates/proxima-plugin-host",
-    "crates/proxima-ipc",
-    "crates/proxima-config",
+    "waycore",
+    "crates/waycore-core",
+    "crates/waycore-plugin-api",
+    "crates/waycore-plugin-host",
+    "crates/waycore-ipc",
+    "crates/waycore-config",
     "plugins/wm-floating",
     "plugins/deco-basic",
     "plugins/keybinds",
@@ -36,14 +36,14 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-proxima-core = { path = "crates/proxima-core" }
-proxima-config = { path = "crates/proxima-config" }
-proxima-plugin-api = { path = "crates/proxima-plugin-api" }
-proxima-plugin-host = { path = "crates/proxima-plugin-host" }
-proxima-ipc = { path = "crates/proxima-ipc" }
-proxima-wm-floating = { path = "plugins/wm-floating" }
-proxima-deco-basic = { path = "plugins/deco-basic" }
-proxima-keybinds = { path = "plugins/keybinds" }
+waycore-core = { path = "crates/waycore-core" }
+waycore-config = { path = "crates/waycore-config" }
+waycore-plugin-api = { path = "crates/waycore-plugin-api" }
+waycore-plugin-host = { path = "crates/waycore-plugin-host" }
+waycore-ipc = { path = "crates/waycore-ipc" }
+waycore-wm-floating = { path = "plugins/wm-floating" }
+waycore-deco-basic = { path = "plugins/deco-basic" }
+waycore-keybinds = { path = "plugins/keybinds" }
 
 # Smithay is pinned to a git revision of master (DESIGN.md, decision 1).
 # Bump it deliberately, in its own commit.
@@ -70,5 +70,5 @@ notify = "8"
 # Decoration drawing: shapes (tiny-skia) and text shaping/rasterizing (cosmic-text).
 tiny-skia = "0.11"
 cosmic-text = "0.19"
-# PNG encoding for `proximactl screenshot` (debugging).
+# PNG encoding for `waycorectl screenshot` (debugging).
 png = "0.17"

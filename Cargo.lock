@@ -1571,116 +1571,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proxima"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "calloop",
- "proxima-config",
- "proxima-core",
- "proxima-deco-basic",
- "proxima-keybinds",
- "proxima-plugin-host",
- "proxima-wm-floating",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "proxima-config"
-version = "0.0.1"
-dependencies = [
- "notify",
- "serde",
- "toml 0.9.12+spec-1.1.0",
- "tracing",
-]
-
-[[package]]
-name = "proxima-core"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "cosmic-text",
- "libc",
- "png",
- "proxima-config",
- "proxima-ipc",
- "proxima-plugin-api",
- "proxima-plugin-host",
- "serde_json",
- "smithay",
- "smithay-drm-extras",
- "tiny-skia",
- "tracing",
- "xcursor",
- "zbus",
-]
-
-[[package]]
-name = "proxima-deco-basic"
-version = "0.0.1"
-dependencies = [
- "proxima-plugin-api",
- "serde",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "proxima-ipc"
-version = "0.0.1"
-dependencies = [
- "proxima-plugin-api",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "proxima-keybinds"
-version = "0.0.1"
-dependencies = [
- "proxima-plugin-api",
- "serde",
- "toml 0.9.12+spec-1.1.0",
- "tracing",
-]
-
-[[package]]
-name = "proxima-plugin-api"
-version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "proxima-plugin-host"
-version = "0.0.1"
-dependencies = [
- "proxima-plugin-api",
- "toml 0.9.12+spec-1.1.0",
- "tracing",
-]
-
-[[package]]
-name = "proxima-wm-floating"
-version = "0.0.1"
-dependencies = [
- "proxima-plugin-api",
- "serde",
-]
-
-[[package]]
-name = "proximactl"
-version = "0.0.1"
-dependencies = [
- "proxima-ipc",
- "proxima-plugin-api",
- "serde_json",
-]
-
-[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2607,6 +2497,116 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "waycore"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "calloop",
+ "tracing",
+ "tracing-subscriber",
+ "waycore-config",
+ "waycore-core",
+ "waycore-deco-basic",
+ "waycore-keybinds",
+ "waycore-plugin-host",
+ "waycore-wm-floating",
+]
+
+[[package]]
+name = "waycore-config"
+version = "0.0.1"
+dependencies = [
+ "notify",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
+name = "waycore-core"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "cosmic-text",
+ "libc",
+ "png",
+ "serde_json",
+ "smithay",
+ "smithay-drm-extras",
+ "tiny-skia",
+ "tracing",
+ "waycore-config",
+ "waycore-ipc",
+ "waycore-plugin-api",
+ "waycore-plugin-host",
+ "xcursor",
+ "zbus",
+]
+
+[[package]]
+name = "waycore-deco-basic"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+ "waycore-plugin-api",
+]
+
+[[package]]
+name = "waycore-ipc"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "waycore-plugin-api",
+]
+
+[[package]]
+name = "waycore-keybinds"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "waycore-plugin-api",
+]
+
+[[package]]
+name = "waycore-plugin-api"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "waycore-plugin-host"
+version = "0.0.1"
+dependencies = [
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "waycore-plugin-api",
+]
+
+[[package]]
+name = "waycore-wm-floating"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "waycore-plugin-api",
+]
+
+[[package]]
+name = "waycorectl"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "waycore-ipc",
+ "waycore-plugin-api",
 ]
 
 [[package]]

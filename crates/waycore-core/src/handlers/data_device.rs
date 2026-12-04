@@ -1,0 +1,95 @@
+//! `wl_data_device_manager`: clipboard and drag-and-drop.
+//!
+//! Copy/paste on Wayland never passes the data through the compositor's
+//! memory. The copying app offers a list of formats (MIME types); when another
+//! app pastes, the compositor connects the two with a pipe and the data flows
+//! directly between them. Smithay does that plumbing; we only decide who has
+//! clipboard focus (the window with keyboard focus, see `SeatHandler`).
+
+use smithay::{
+    input::{
+        Seat,
+        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        pointer::Focus,
+    },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::Serial,
+    wayland::selection::{
+        SelectionHandler, SelectionSource, SelectionTarget,
+        data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
+        primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
+    },
+};
+
+use crate::Waycore;
+
+/// Smithay calls these when a *Wayland* app's selection changes, so the
+/// X11 side (Xwayland's clipboard) can follow. See `xwayland.rs`.
+impl SelectionHandler for Waycore {
+    type SelectionUserData = ();
+
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.x11_new_selection(target, source.map(|s| s.mime_types()));
+    }
+
+    fn send_selection(
+        &mut self,
+        target: SelectionTarget,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        self.x11_send_selection(target, mime_type, fd);
+    }
+}
+
+impl DataDeviceHandler for Waycore {
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
+    }
+}
+
+/// Middle-click paste. Only reachable when the global exists, which is only
+/// when `clipboard.primary_selection = true` (decision 11).
+impl PrimarySelectionHandler for Waycore {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        // Smithay only calls this for clients bound to the global, and the
+        // global is never created while the state is `None`.
+        self.primary_selection_state
+            .as_mut()
+            .expect("primary selection used without its global")
+    }
+}
+
+impl DndGrabHandler for Waycore {}
+
+impl WaylandDndGrabHandler for Waycore {
+    /// A client started dragging something (a file, some text).
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                // Like a move grab, a drag takes over the pointer until release.
+                let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            // No touch input yet.
+            GrabType::Touch => source.cancel(),
+        }
+    }
+}

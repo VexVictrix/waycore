@@ -19,13 +19,13 @@
 //! force = false   # true: ask every app for server-side decorations
 //! ```
 //!
-//! Built-in plugins use only the public `proxima-plugin-api`, never Smithay.
+//! Built-in plugins use only the public `waycore-plugin-api`, never Smithay.
 
-use proxima_plugin_api::{
+use serde::Deserialize;
+use waycore_plugin_api::{
     API_VERSION, Canvas, Color, Context, DecoAction, DecoLayout, DecoMode, DecoRegion, Decorator, Edges,
     Insets, Plugin, PluginError, PluginInfo, Point, Primitive, Rect, Size, WindowInfo,
 };
-use serde::Deserialize;
 
 /// Width of the invisible resize margin outside the border.
 const MARGIN: i32 = 4;
@@ -291,7 +291,7 @@ impl Decorator for DecoBasic {
 
 #[cfg(test)]
 mod tests {
-    use proxima_plugin_api::{PluginConfig, WindowId, World};
+    use waycore_plugin_api::{PluginConfig, WindowId, World};
 
     use super::*;
 

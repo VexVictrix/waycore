@@ -1,7 +1,0 @@
-[Desktop Entry]
-Name=Proxima
-Comment=A modular, permissive Wayland compositor
-# install.sh replaces this with the installed path.
-Exec=proxima-session
-Type=Application
-DesktopNames=Proxima

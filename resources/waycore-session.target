@@ -1,0 +1,8 @@
+# Started by Waycore once its environment is exported (systemd only), so
+# user services that wait for a graphical session start with it: portals,
+# notification daemons, polkit agents. Stopped when Waycore exits.
+[Unit]
+Description=Waycore compositor session
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

@@ -1,6 +1,6 @@
 [package]
-name = "proxima-wm-floating"
-description = "Default floating window manager plugin for Proxima."
+name = "waycore-wm-floating"
+description = "Default floating window manager plugin for Waycore."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,5 +8,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-proxima-plugin-api.workspace = true
+waycore-plugin-api.workspace = true
 serde.workspace = true

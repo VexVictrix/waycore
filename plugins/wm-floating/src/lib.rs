@@ -7,9 +7,9 @@
 //!   diagonally from the output's top-left corner. It exists to show that
 //!   placement is pure policy, swappable in `config.toml`.
 //!
-//! Built-in plugins use only the public `proxima-plugin-api`, never Smithay.
+//! Built-in plugins use only the public `waycore-plugin-api`, never Smithay.
 
-use proxima_plugin_api::{
+use waycore_plugin_api::{
     API_VERSION, Context, Placement, Plugin, PluginInfo, Point, Rect, WindowInfo, WindowManager,
 };
 

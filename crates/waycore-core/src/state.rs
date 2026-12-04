@@ -192,6 +192,8 @@ pub struct Waycore {
     pub config_path: Option<PathBuf>,
     /// Watches `config_path` for live reload.
     pub config_watcher: Option<ConfigWatcher>,
+    /// The event-loop source that receives `config_watcher`'s events.
+    pub config_watch_source: Option<smithay::reexports::calloop::RegistrationToken>,
     /// A reload is scheduled (debounces the several events one save causes).
     pub reload_pending: bool,
     /// Turns decoration primitives into pixels.
@@ -326,6 +328,7 @@ impl Waycore {
             desktop,
             config_path,
             config_watcher: None,
+            config_watch_source: None,
             reload_pending: false,
             deco_rasterizer: DecoRasterizer::default(),
             ipc,

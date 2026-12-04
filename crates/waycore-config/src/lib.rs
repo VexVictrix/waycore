@@ -403,32 +403,96 @@ fn merge(base: &mut toml::Table, over: toml::Table) {
 /// Keeps a file watch alive; dropping it stops watching.
 pub struct ConfigWatcher {
     _watcher: notify::RecommendedWatcher,
+    /// The folder actually watched.
+    watched: PathBuf,
 }
 
-/// Calls `on_change` (on a background thread) whenever `path` is written,
-/// created or replaced.
+impl ConfigWatcher {
+    /// The folder being watched: the config file's own folder, or, while
+    /// that doesn't exist yet, the nearest folder above it that does.
+    pub fn watched_dir(&self) -> &Path {
+        &self.watched
+    }
+}
+
+/// What a [`watch`] noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// The config file was written, created or replaced: reload it.
+    Changed,
+    /// A folder on the way to the config file appeared, or the config
+    /// folder went away: call [`watch`] again so it watches the right
+    /// folder, then reload if the file now exists (it may have been created
+    /// before the new watch started).
+    Rearm,
+}
+
+/// Calls `on_event` (on a background thread) when the config file changes,
+/// or when the watch needs to be set up again.
 ///
-/// Watches the *directory*, not the file: editors often save by writing a new
+/// Watches the *folder*, not the file: editors often save by writing a new
 /// file and renaming it over the old one, which a watch on the old file would
-/// miss. Expect several calls per save; debounce on the receiving side.
-pub fn watch(path: &Path, on_change: impl Fn() + Send + 'static) -> notify::Result<ConfigWatcher> {
+/// miss. Expect several `Changed` calls per save; debounce on the receiving
+/// side.
+///
+/// **A folder that doesn't exist yet.** With no `~/.config/waydesk/` at
+/// startup, this watches the nearest folder above it that exists (say
+/// `~/.config/`), and reports [`WatchEvent::Rearm`] when the next folder on
+/// the way down appears. The caller then calls `watch` again, which moves the
+/// watch one or more levels closer. (The watch can't move itself: adding a
+/// watch from inside notify's callback deadlocks on Linux.)
+pub fn watch(path: &Path, on_event: impl Fn(WatchEvent) + Send + 'static) -> notify::Result<ConfigWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher as _};
 
-    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // `Path::new("config.toml").parent()` is `Some("")`, meaning "here".
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let watched = dir
+        .ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let direct = watched == dir;
+    // While watching an ancestor: the name of the next folder down.
+    let next = (!direct)
+        .then(|| {
+            dir.strip_prefix(&watched)
+                .ok()?
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_os_string())
+        })
+        .flatten();
     let name = path.file_name().map(|n| n.to_os_string());
+    let dir_for_events = dir.clone();
+
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
-        let relevant = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
-            && event
+        let named = |n: &Option<std::ffi::OsString>| {
+            event
                 .paths
                 .iter()
-                .any(|p| p.file_name().map(|n| n.to_os_string()) == name);
-        if relevant {
-            on_change();
+                .any(|p| p.file_name().map(|f| f.to_os_string()) == *n)
+        };
+        let appeared = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
+        if direct {
+            if appeared && named(&name) {
+                on_event(WatchEvent::Changed);
+            } else if matches!(event.kind, EventKind::Remove(_)) && event.paths.contains(&dir_for_events) {
+                // The config folder itself was deleted; its watch is gone.
+                on_event(WatchEvent::Rearm);
+            }
+        } else if appeared && named(&next) {
+            on_event(WatchEvent::Rearm);
         }
     })?;
-    watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-    Ok(ConfigWatcher { _watcher: watcher })
+    watcher.watch(&watched, RecursiveMode::NonRecursive)?;
+    Ok(ConfigWatcher {
+        _watcher: watcher,
+        watched,
+    })
 }
 
 #[cfg(test)]
@@ -595,6 +659,53 @@ mod tests {
         let wm = &config.plugin["desk-wm"];
         assert_eq!(wm["gap"].as_integer(), Some(0));
         assert_eq!(wm["border"].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn watch_follows_folders_created_after_it_started() {
+        use std::{sync::mpsc, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("waycore-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("a/b/config.toml");
+        let (tx, rx) = mpsc::channel();
+        let start = |tx: mpsc::Sender<WatchEvent>| {
+            watch(&file, move |e| {
+                let _ = tx.send(e);
+            })
+            .unwrap()
+        };
+        // Waits for `want`, skipping other events; panics after a while.
+        let expect = |want: WatchEvent| loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(e) if e == want => break,
+                Ok(_) => continue,
+                Err(_) => panic!("no {want:?} event"),
+            }
+        };
+
+        let w = start(tx.clone());
+        assert_eq!(w.watched_dir(), root);
+        std::fs::create_dir(root.join("a")).unwrap();
+        expect(WatchEvent::Rearm);
+
+        let w = start(tx.clone());
+        assert_eq!(w.watched_dir(), root.join("a"));
+        std::fs::create_dir(root.join("a/b")).unwrap();
+        expect(WatchEvent::Rearm);
+
+        let w = start(tx.clone());
+        assert_eq!(w.watched_dir(), root.join("a/b"));
+        std::fs::write(&file, "").unwrap();
+        expect(WatchEvent::Changed);
+
+        // Deleting the config folder asks for a new watch, one level up.
+        std::fs::remove_dir_all(root.join("a/b")).unwrap();
+        expect(WatchEvent::Rearm);
+        drop(w);
+        assert_eq!(start(tx).watched_dir(), root.join("a"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

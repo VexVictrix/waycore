@@ -5,7 +5,7 @@
 //! run any command. The plugins are *policy*: where a window goes, what its
 //! frame looks like, what a key does. This module is where the two meet.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use smithay::{
     desktop::Window,
@@ -23,7 +23,7 @@ use smithay::{
     },
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
-use waycore_config::Config;
+use waycore_config::{Config, WatchEvent};
 use waycore_plugin_api::{
     Command, DecoMode, Event, Insets, OutputId, OutputInfo, Rect, WindowId, WindowInfo, WindowRequest, World,
 };
@@ -282,27 +282,53 @@ impl Waycore {
         keyboard.change_repeat_info(kb.repeat_rate, kb.repeat_delay);
     }
 
-    /// Watches the config file and reloads when it changes.
+    /// Watches the config file and reloads when it changes. Also called
+    /// again whenever the watch has to move (see [`waycore_config::watch`]):
+    /// a config folder created after startup is picked up.
     pub fn watch_config(&mut self) {
         let Some(path) = self.config_path.clone() else {
             return;
         };
+        // Drop the old watch first: its channel source goes away with it.
+        self.config_watcher = None;
+        if let Some(token) = self.config_watch_source.take() {
+            self.loop_handle.remove(token);
+        }
         // notify reports changes on its own thread; a calloop channel hands
         // them to the event loop.
-        let (sender, receiver) = channel::channel::<()>();
-        if let Err(err) = self.loop_handle.insert_source(receiver, |event, _, state| {
-            if let channel::Event::Msg(()) = event {
-                state.schedule_config_reload();
+        let (sender, receiver) = channel::channel::<WatchEvent>();
+        match self
+            .loop_handle
+            .insert_source(receiver, |event, _, state| match event {
+                channel::Event::Msg(WatchEvent::Changed) => state.schedule_config_reload(),
+                channel::Event::Msg(WatchEvent::Rearm) => {
+                    state.watch_config();
+                    // The file may have been created before the new watch began.
+                    if state.config_path.as_deref().is_some_and(Path::exists) {
+                        state.schedule_config_reload();
+                    }
+                }
+                channel::Event::Closed => {}
+            }) {
+            Ok(token) => self.config_watch_source = Some(token),
+            Err(err) => {
+                tracing::warn!(%err, "can't watch the config file");
+                return;
             }
-        }) {
-            tracing::warn!(%err, "can't watch the config file");
-            return;
         }
-        match waycore_config::watch(&path, move || {
-            let _ = sender.send(());
+        match waycore_config::watch(&path, move |event| {
+            let _ = sender.send(event);
         }) {
             Ok(watcher) => {
-                tracing::info!(path = %path.display(), "watching the config file for changes");
+                if watcher.watched_dir() == path.parent().unwrap_or(Path::new("")) {
+                    tracing::info!(path = %path.display(), "watching the config file for changes");
+                } else {
+                    tracing::info!(
+                        path = %path.display(),
+                        waiting_in = %watcher.watched_dir().display(),
+                        "config folder doesn't exist yet; watching for it to appear"
+                    );
+                }
                 self.config_watcher = Some(watcher);
             }
             Err(err) => tracing::info!(%err, path = %path.display(), "not watching the config file"),

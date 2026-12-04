@@ -28,6 +28,7 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 - Everything is a `Command`. Keybindings, IPC, D-Bus and plugins all go through the same enum.
 - `waycore-plugin-api` must not depend on `smithay`. Plugins see `WindowId`s and snapshots, never Smithay types.
 - A plugin panic or a misbehaving client must never crash the session: disable the plugin, or disconnect the client.
+- No graphics-API-specific code outside `backend/winit.rs` and `backend/udev.rs`. The rest of the core is generic over `render::WaycoreRenderer` and reaches the renderer through `Backend` methods.
 - Everything runs single-threaded on the calloop event loop. Never block inside a handler or plugin hook.
 
 ## Working conventions

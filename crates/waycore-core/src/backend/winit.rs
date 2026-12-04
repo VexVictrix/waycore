@@ -22,7 +22,14 @@
 use anyhow::Context as _;
 use smithay::{
     backend::{
-        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
+        allocator::format::FormatSet,
+        drm::DrmNode,
+        egl::EGLDevice,
+        renderer::{
+            ImportDma,
+            damage::OutputDamageTracker,
+            gles::{GlesRenderer, GlesTexture},
+        },
         winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -46,6 +53,19 @@ pub struct WinitData {
     damage_tracker: OutputDamageTracker,
     /// False until the first frame is on screen (see [`try_render`]).
     presented_once: bool,
+}
+
+impl WinitData {
+    /// The dmabuf formats the renderer can import, and the GPU's render node
+    /// (found through EGL, which the GLES renderer runs on), for
+    /// `zwp_linux_dmabuf_v1`.
+    pub fn dmabuf_info(&mut self) -> (FormatSet, Option<DrmNode>) {
+        let renderer = self.backend.renderer();
+        let node = EGLDevice::device_for_display(renderer.egl_context().display())
+            .ok()
+            .and_then(|device| device.try_get_render_node().ok().flatten());
+        (renderer.dmabuf_formats(), node)
+    }
 }
 
 /// Opens the window. Register its events afterwards with [`register`].
@@ -188,13 +208,14 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
     // window surface (on NVIDIA that breaks the surface).
     let size = data.backend.window_size();
     for (client, path) in screenshot_requests.drain(..) {
-        let reply = match save_screenshot(data.backend.renderer(), &elements, size, scale, &path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "screenshot saved");
-                waycore_ipc::Reply::Ok
-            }
-            Err(err) => waycore_ipc::Reply::Error(format!("screenshot failed: {err:#}")),
-        };
+        let reply =
+            match save_screenshot::<_, GlesTexture>(data.backend.renderer(), &elements, size, scale, &path) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "screenshot saved");
+                    waycore_ipc::Reply::Ok
+                }
+                Err(err) => waycore_ipc::Reply::Error(format!("screenshot failed: {err:#}")),
+            };
         if let Some(ipc) = ipc.as_mut() {
             ipc.reply(client, &reply);
         }

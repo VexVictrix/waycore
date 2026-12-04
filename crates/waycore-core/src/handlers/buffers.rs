@@ -5,7 +5,7 @@ use smithay::{
     wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
 };
 
-use crate::{Waycore, backend::import_dmabuf};
+use crate::Waycore;
 
 impl DmabufHandler for Waycore {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
@@ -16,7 +16,7 @@ impl DmabufHandler for Waycore {
     /// read it, so a bad buffer fails here (the client is told and can fall
     /// back) instead of later in the middle of rendering.
     fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
-        if import_dmabuf(self.backend.renderer(), &dmabuf) {
+        if self.backend.import_dmabuf(&dmabuf) {
             if let Err(err) = notifier.successful::<Waycore>() {
                 tracing::debug!(?err, "client went away during dmabuf import");
             }

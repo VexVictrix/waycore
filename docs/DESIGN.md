@@ -194,6 +194,8 @@ Once per vblank per output, Waycore collects *render elements* in back-to-front 
 
 A `render_elements!` macro defines one `WaycoreRenderElement` enum over the element types (surfaces, solid colours, textures for decorations and cursor). Nested, `OutputDamageTracker` renders into the winit window. On hardware, `DrmCompositor` does the same into GBM buffers and can put the cursor or a fullscreen window directly on a hardware plane. After rendering, Waycore calls `send_frame` on each visible surface so clients draw their next frame.
 
+**No graphics API in the core.** `render.rs` is generic over a `WaycoreRenderer` bound: any Smithay renderer that imports client buffers (`ImportAll`) and CPU images (`ImportMem`). Screenshots add `Offscreen` + `ExportMem`. Only `backend/winit.rs` and `backend/udev.rs` name a concrete renderer (`GlesRenderer`) and its EGL details, such as finding the render node for dmabuf feedback. The rest of the core reaches the renderer only through `Backend` methods (`import_dmabuf`). A Pixman fallback or a wgpu renderer (decision 9) is then a backend change. Clients are unaffected either way: they hand over finished buffers, whatever they draw with.
+
 ### Backends
 
 - **winit (development).** `winit::init::<GlesRenderer>()` returns a window plus renderer; input arrives as winit events. One fake output matches the window size.
@@ -659,7 +661,7 @@ All twelve are decided. The table records each choice and what it changes in the
 | 6 | Tier-2 plugin runtime | WASM components | `wasmtime` + WIT after the MVP; Lua is out |
 | 7 | Shell | Waydesk, your own desktop on Purple / purple-gfx (winit, vello, wgpu), maybe some GTK4 | Waycore provides layer-shell, foreign-toplevel and later `waycore_shell_v1`. winit can't create layer surfaces, so Purple needs a second window backend built on `smithay-client-toolkit` that creates a `zwlr_layer_surface_v1` and gives wgpu its `wl_surface` as a raw window handle. Waybar and fuzzel are used only for testing until then |
 | 8 | Permission model | Fully open | Every global goes to every client; filtering hooks stay in the design for later |
-| 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. wgpu becomes a post-MVP research track (below) |
+| 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. The core is generic over the renderer and only the backends name GLES (section 4, "Rendering"). wgpu becomes a post-MVP research track (below) |
 | 10 | Init systems | Both systemd and seatd/elogind | libseat for devices; the systemd session target is optional, skipped when systemd isn't present |
 | 11 | Middle-click paste | Off by default, optional | The zwp\_primary\_selection global is not created unless primary\_selection = true in config, so Wayland apps can't middle-click paste. XWayland's PRIMARY selection isn't bridged to Wayland unless the option is on. Reloading the config creates or removes the global live. |
 | 12 | Overlays | Compositor-drawn; never injected into apps | Layer-shell `overlay` layer for whole-monitor overlays, `waycore_overlay_v1` for overlays on one window; works with any graphics API and under Xwayland (section 9, "Overlays") |

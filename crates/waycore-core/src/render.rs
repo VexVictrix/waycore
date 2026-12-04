@@ -10,18 +10,23 @@
 //! popups, its surfaces, then its server-side frame. Building the list per
 //! window (rather than all windows, then all frames) keeps a lower window's
 //! title bar from being drawn over a higher window. Layer-shell joins in M6.
+//!
+//! **No graphics API here.** Everything in this file is generic over
+//! [`WaycoreRenderer`]: any Smithay renderer that can import client buffers
+//! and CPU images. Only the backends (`backend/winit.rs`, `backend/udev.rs`)
+//! pick a concrete one (`GlesRenderer` today; Pixman or a wgpu renderer
+//! could follow without touching the rest of the core).
 
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use smithay::{
     backend::renderer::{
-        ImportAll, ImportMem,
+        Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
         element::{
             AsRenderElements, Kind,
             memory::MemoryRenderBufferRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
-        gles::GlesRenderer,
     },
     desktop::{Space, Window, utils::send_frames_surface_tree},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
@@ -42,6 +47,14 @@ use crate::{
 /// Background colour (RGBA, 0.0 to 1.0): a deep purple.
 pub const CLEAR_COLOR: [f32; 4] = [0.18, 0.11, 0.30, 1.0];
 
+/// What the core needs from a renderer: import client buffers (shm and
+/// dmabuf, through [`ImportAll`]) and CPU images (cursor, decorations,
+/// through [`ImportMem`]). Every Smithay renderer that can do both qualifies
+/// automatically.
+pub trait WaycoreRenderer: Renderer<TextureId: Clone + Send + 'static> + ImportAll + ImportMem {}
+
+impl<R> WaycoreRenderer for R where R: Renderer<TextureId: Clone + Send + 'static> + ImportAll + ImportMem {}
+
 render_elements! {
     /// Everything Waycore draws.
     pub WaycoreRenderElement<R> where R: ImportAll + ImportMem;
@@ -52,13 +65,13 @@ render_elements! {
 }
 
 /// The windows (with popups and decorations) to draw on `output`, front to back.
-pub fn space_elements(
-    renderer: &mut GlesRenderer,
+pub fn space_elements<R: WaycoreRenderer>(
+    renderer: &mut R,
     space: &Space<Window>,
     windows: &HashMap<WindowId, WindowMeta>,
     output: &Output,
     scale: Scale<f64>,
-) -> Vec<WaycoreRenderElement<GlesRenderer>> {
+) -> Vec<WaycoreRenderElement<R>> {
     let output_loc = space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
     let mut elements = Vec::new();
     for window in space.elements().rev() {
@@ -68,9 +81,7 @@ pub fn space_elements(
         // A window's buffer can be bigger than its geometry (client-side
         // shadows); the geometry's offset says where the visible part starts.
         let render_loc = (loc - window.geometry().loc - output_loc).to_physical_precise_round(scale);
-        elements.extend(
-            window.render_elements::<WaycoreRenderElement<GlesRenderer>>(renderer, render_loc, scale, 1.0),
-        );
+        elements.extend(window.render_elements::<WaycoreRenderElement<R>>(renderer, render_loc, scale, 1.0));
 
         let Some(deco) = window_id(window)
             .and_then(|id| windows.get(&id))
@@ -103,14 +114,14 @@ pub fn space_elements(
 ///
 /// Takes the individual fields rather than `&mut Waycore` so the backend can
 /// call it while it also holds its renderer.
-pub fn cursor_elements(
-    renderer: &mut GlesRenderer,
+pub fn cursor_elements<R: WaycoreRenderer>(
+    renderer: &mut R,
     status: &mut CursorImageStatus,
     cursor: &Cursor,
     pointer_location: Option<Point<f64, Logical>>,
     time: Duration,
     scale: Scale<f64>,
-) -> Vec<WaycoreRenderElement<GlesRenderer>> {
+) -> Vec<WaycoreRenderElement<R>> {
     // A client cursor surface can be destroyed at any time; fall back then.
     if let CursorImageStatus::Surface(surface) = status
         && !surface.alive()
@@ -190,42 +201,56 @@ fn to_physical(
     (position - hotspot.to_f64()).to_physical(scale).to_i32_round()
 }
 
-/// Draws `elements` into an offscreen texture and saves it as a PNG (for
+/// Draws `elements` into an offscreen buffer and saves it as a PNG (for
 /// `waycorectl screenshot`). `size` is the output size in pixels.
-pub fn save_screenshot(
-    renderer: &mut GlesRenderer,
-    elements: &[WaycoreRenderElement<GlesRenderer>],
+///
+/// `T` is the renderer's offscreen buffer type (for `GlesRenderer`, a
+/// `GlesTexture`); the backend names it, since it knows its renderer.
+pub fn save_screenshot<R, T>(
+    renderer: &mut R,
+    elements: &[WaycoreRenderElement<R>],
     size: smithay::utils::Size<i32, Physical>,
     scale: Scale<f64>,
     path: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    R: WaycoreRenderer + Offscreen<T> + Bind<T> + ExportMem,
+    T: Texture,
+{
     use smithay::backend::{
         allocator::Fourcc,
-        renderer::{
-            Bind, ExportMem, Offscreen, TextureMapping, damage::OutputDamageTracker, gles::GlesTexture,
-        },
+        renderer::{TextureMapping, damage::OutputDamageTracker},
     };
     use smithay::utils::{Rectangle, Transform};
 
-    let mut texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())?;
-    let mut framebuffer = renderer.bind(&mut texture)?;
+    // Renderer errors aren't all `Send + Sync`, so they can't go into an
+    // `anyhow::Error` directly; their message can.
+    let err = |what: &'static str| move |e: R::Error| anyhow::anyhow!("{what}: {e}");
+    let mut buffer: T = renderer
+        .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
+        .map_err(err("couldn't create the offscreen buffer"))?;
+    let mut framebuffer = renderer.bind(&mut buffer).map_err(err("couldn't bind it"))?;
     // A fresh tracker with age 0 draws every pixel.
     let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
     tracker
         .render_output(renderer, &mut framebuffer, 0, elements, CLEAR_COLOR)
         .map_err(|err| anyhow::anyhow!("render failed: {err:?}"))?;
 
-    let mapping = renderer.copy_framebuffer(
-        &framebuffer,
-        Rectangle::from_size((size.w, size.h).into()),
-        Fourcc::Abgr8888,
-    )?;
+    let mapping = renderer
+        .copy_framebuffer(
+            &framebuffer,
+            Rectangle::from_size((size.w, size.h).into()),
+            Fourcc::Abgr8888,
+        )
+        .map_err(err("couldn't copy the frame"))?;
     let flipped = mapping.flipped();
-    let pixels = renderer.map_texture(&mapping)?;
+    let pixels = renderer
+        .map_texture(&mapping)
+        .map_err(err("couldn't read the frame"))?;
     let stride = size.w as usize * 4;
     let mut rows: Vec<&[u8]> = pixels.chunks_exact(stride).take(size.h as usize).collect();
-    // OpenGL textures start at the bottom row; `flipped` says the mapping
-    // already turned that around.
+    // Some renderers (OpenGL) store images bottom row first; `flipped` says
+    // whether the mapping already turned that around.
     if !flipped {
         rows.reverse();
     }

@@ -32,6 +32,7 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::Context as _;
 use smithay::{
     backend::{
+        allocator::format::FormatSet,
         allocator::{
             Fourcc,
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
@@ -45,7 +46,10 @@ use smithay::{
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::gles::GlesRenderer,
+        renderer::{
+            ImportDma,
+            gles::{GlesRenderer, GlesTexture},
+        },
         session::{
             Event as SessionEvent, Session,
             libseat::{LibSeatSession, LibSeatSessionNotifier},
@@ -104,10 +108,20 @@ pub struct UdevData {
 /// The primary GPU and the monitors it drives.
 pub struct Gpu {
     node: DrmNode,
+    /// The GPU's render node, told to clients in dmabuf feedback.
+    render_node: Option<DrmNode>,
     pub renderer: GlesRenderer,
     manager: OutputManager,
     scanner: DrmScanner,
     surfaces: HashMap<crtc::Handle, OutputSurface>,
+}
+
+impl Gpu {
+    /// The dmabuf formats the renderer can import, and the render node, for
+    /// `zwp_linux_dmabuf_v1`.
+    pub fn dmabuf_info(&self) -> (FormatSet, Option<DrmNode>) {
+        (self.renderer.dmabuf_formats(), self.render_node)
+    }
 }
 
 /// One lit monitor.
@@ -198,6 +212,7 @@ pub fn init() -> anyhow::Result<(UdevData, Sources)> {
         libinput,
         gpu: Gpu {
             node,
+            render_node,
             renderer,
             manager,
             scanner: DrmScanner::new(),
@@ -558,10 +573,11 @@ fn render_surface(state: &mut Waycore, crtc: crtc::Handle) {
     if let Some(mode) = output.current_mode() {
         let size = output.current_transform().transform_size(mode.size);
         for (client, path) in screenshot_requests.drain(..) {
-            let reply = match save_screenshot(&mut gpu.renderer, &elements, size, scale, &path) {
-                Ok(()) => waycore_ipc::Reply::Ok,
-                Err(err) => waycore_ipc::Reply::Error(format!("screenshot failed: {err:#}")),
-            };
+            let reply =
+                match save_screenshot::<_, GlesTexture>(&mut gpu.renderer, &elements, size, scale, &path) {
+                    Ok(()) => waycore_ipc::Reply::Ok,
+                    Err(err) => waycore_ipc::Reply::Error(format!("screenshot failed: {err:#}")),
+                };
             if let Some(ipc) = ipc.as_mut() {
                 ipc.reply(client, &reply);
             }

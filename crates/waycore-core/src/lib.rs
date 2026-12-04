@@ -10,6 +10,7 @@
 //! - [`handlers`]: one module per Wayland protocol.
 //! - [`input`]: turns backend input events into client events, grabs and commands.
 //! - [`grabs`]: moving and resizing windows with the pointer.
+//! - [`desktop`]: which desktop runs on Waycore (names, folders, config defaults).
 //! - [`commands`]: applies [`Command`](waycore_plugin_api::Command)s; focus.
 //! - [`plugins`]: snapshots for plugins, asking them, (re)loading them.
 //! - [`decorations`]: server-side frames from the decorator plugin.
@@ -27,6 +28,7 @@ pub mod backend;
 pub mod commands;
 pub mod cursor;
 pub mod decorations;
+pub mod desktop;
 pub mod focus;
 pub mod grabs;
 pub mod handlers;
@@ -40,6 +42,7 @@ pub mod state;
 pub mod windows;
 pub mod xwayland;
 
+pub use desktop::Desktop;
 pub use state::{ClientState, Waycore};
 
 /// Re-exported so the binary uses exactly the Smithay revision we pin.

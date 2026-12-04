@@ -21,6 +21,8 @@ use std::{collections::HashMap, ffi::OsStr, path::Path};
 
 use zbus::blocking::Connection;
 
+use crate::Desktop;
+
 /// The variables Waycore sets for its session.
 pub struct SessionEnv {
     vars: Vec<(String, String)>,
@@ -30,18 +32,14 @@ pub struct SessionEnv {
     /// on exit. Another session of the same user (GNOME on another VT)
     /// shares `systemd --user`; unsetting its WAYLAND_DISPLAY would break it.
     systemd_previous: Vec<String>,
-    /// `waycore-session.target` was started and must be stopped on exit.
+    /// The optional systemd target, `<desktop id>-session.target`.
+    target: String,
+    /// `target` was started and must be stopped on exit.
     target_started: bool,
     /// The "nested on the host's bus" warning was shown (export runs again
     /// when Xwayland is up).
     warned_nested: bool,
 }
-
-/// The optional systemd user target for a Waycore session (DESIGN.md
-/// section 8, step 5). It binds `graphical-session.target`, so user
-/// services that wait for a graphical session (portals, notification
-/// daemons, polkit agents) start with Waycore and stop with it.
-pub const SESSION_TARGET: &str = "waycore-session.target";
 
 /// Where to export the environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +71,12 @@ pub fn is_private_bus(bus_address: Option<&str>, runtime_dir: Option<&str>) -> b
 
 impl SessionEnv {
     /// Builds the variable set for a Wayland socket name such as `wayland-1`.
-    pub fn new(socket_name: &OsStr) -> Self {
+    ///
+    /// The desktop's optional systemd user target, `<id>-session.target`
+    /// (DESIGN.md section 8, step 5), binds `graphical-session.target`, so
+    /// user services that wait for a graphical session (portals,
+    /// notification daemons, polkit agents) start and stop with it.
+    pub fn new(socket_name: &OsStr, desktop: &Desktop) -> Self {
         let vars = vec![
             (
                 "WAYLAND_DISPLAY".into(),
@@ -81,13 +84,14 @@ impl SessionEnv {
             ),
             ("XDG_SESSION_TYPE".into(), "wayland".into()),
             // Portals and some apps pick behaviour by desktop name.
-            ("XDG_CURRENT_DESKTOP".into(), "Waycore".into()),
-            ("XDG_SESSION_DESKTOP".into(), "waycore".into()),
+            ("XDG_CURRENT_DESKTOP".into(), desktop.name().into()),
+            ("XDG_SESSION_DESKTOP".into(), desktop.id().into()),
         ];
         Self {
             vars,
             exported_to_systemd: Vec::new(),
             systemd_previous: Vec::new(),
+            target: desktop.session_target(),
             target_started: false,
             warned_nested: false,
         }
@@ -202,7 +206,7 @@ impl SessionEnv {
                     tracing::info!("exported the session environment to systemd --user");
                     self.exported_to_systemd = self.vars.iter().map(|(k, _)| k.clone()).collect();
                     if !self.target_started {
-                        self.target_started = systemd_unit(&connection, "StartUnit", SESSION_TARGET);
+                        self.target_started = systemd_unit(&connection, "StartUnit", &self.target);
                     }
                 }
                 // Expected without systemd (seatd/elogind systems).
@@ -223,7 +227,7 @@ impl Drop for SessionEnv {
         if self.target_started
             && let Ok(connection) = Connection::session()
         {
-            systemd_unit(&connection, "StopUnit", SESSION_TARGET);
+            systemd_unit(&connection, "StopUnit", &self.target);
         }
         if self.exported_to_systemd.is_empty() {
             return;
@@ -354,7 +358,7 @@ mod tests {
 
     #[test]
     fn env_contains_socket_and_desktop() {
-        let env = SessionEnv::new(OsStr::new("wayland-3"));
+        let env = SessionEnv::new(OsStr::new("wayland-3"), &Desktop::waycore());
         assert!(
             env.vars()
                 .contains(&("WAYLAND_DISPLAY".into(), "wayland-3".into()))

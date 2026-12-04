@@ -41,7 +41,7 @@ use waycore_plugin_api::{Command, DecoAction, DecoMode, Insets, Rect, WindowId};
 use waycore_plugin_host::{PluginHost, Registry};
 
 use crate::{
-    backend::Backend, cursor::Cursor, decorations::DecoRasterizer, decorations::Decoration,
+    Desktop, backend::Backend, cursor::Cursor, decorations::DecoRasterizer, decorations::Decoration,
     focus::KeyboardFocusTarget, ipc::IpcServer, session::SessionEnv,
 };
 
@@ -186,6 +186,8 @@ pub struct Waycore {
     pub plugins: PluginHost,
     /// Every plugin Waycore knows, to (re)load the chosen ones.
     pub registry: Registry,
+    /// The desktop running on Waycore: its names and config defaults.
+    pub desktop: Desktop,
     /// The config file, for reloading. `None` without XDG_CONFIG_HOME/HOME.
     pub config_path: Option<PathBuf>,
     /// Watches `config_path` for live reload.
@@ -230,6 +232,7 @@ impl Waycore {
         event_loop: &mut EventLoop<'static, Self>,
         display: Display<Self>,
         backend: Backend,
+        desktop: Desktop,
         config: Config,
         config_path: Option<PathBuf>,
         registry: Registry,
@@ -278,7 +281,7 @@ impl Waycore {
 
         let display = Rc::new(RefCell::new(display));
         let socket_name = init_wayland_listener(display.clone(), &loop_handle)?;
-        let mut session_env = SessionEnv::new(&socket_name);
+        let mut session_env = SessionEnv::new(&socket_name, &desktop);
         let ipc = IpcServer::start(&loop_handle, &socket_name.to_string_lossy());
         if let Some(ipc) = &ipc {
             session_env.add(waycore_ipc::SOCKET_ENV, &ipc.path().to_string_lossy());
@@ -320,6 +323,7 @@ impl Waycore {
             backend,
             plugins: PluginHost::empty(),
             registry,
+            desktop,
             config_path,
             config_watcher: None,
             reload_pending: false,

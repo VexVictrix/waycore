@@ -204,7 +204,7 @@ impl Waycore {
             tracing::warn!("no config file path; nothing to reload");
             return;
         };
-        let config = match Config::try_load(&path) {
+        let config = match Config::try_load(&path, self.desktop.config_defaults()) {
             Ok(config) => config,
             Err(err) => {
                 tracing::error!("{err}\nKeeping the current config.");

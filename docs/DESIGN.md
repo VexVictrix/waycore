@@ -321,6 +321,28 @@ M3 implements everything above except `SetOutputConfig` (added in M4), `SetKeyma
 
 **Versioning.** The API crate (`waycore-plugin-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
 
+### Building a desktop on Waycore
+
+Waycore is meant to be the base other desktops build on, Waydesk first. A desktop doesn't fork Waycore; it ships its own small compositor binary that depends on the `waycore` library crate:
+
+```rust
+let desktop = Desktop::new("waydesk", "Waydesk")
+    .with_config_defaults("[plugins]\nwm = \"waydesk-wm\"\n")?;
+waycore::Builder::new(desktop)
+    .plugins(waycore::builtin_plugins)        // optional: floating, cascade, deco-basic, keybinds
+    .plugins(|r| { r.add_wm::<WaydeskWm>(); }) // its own plugins, on the same public API
+    .parse_args()?                            // --config, --backend, --help
+    .run()
+```
+
+`waycore/examples/minidesk.rs` is a working template (`cargo run --example minidesk`).
+
+- **`Desktop`** (in `waycore-core`) holds what differs per desktop. Its `id` names the config folder (`~/.config/<id>/config.toml`), the log folder (`~/.local/state/<id>/<id>.log`), the optional systemd target (`<id>-session.target`) and `XDG_SESSION_DESKTOP`. Its `name` becomes `XDG_CURRENT_DESKTOP`, which the portal matches against `<id>-portals.conf`.
+- **Config defaults.** The desktop's defaults are TOML; the user's file is laid over them (tables merge key by key, other values and arrays replace). They are validated when the binary builds its `Desktop`, so they can't be what stops a session from starting.
+- **Shared across desktops:** the IPC socket and `WAYCORE_SOCKET`, so `waycorectl` works with every desktop built on Waycore.
+- **The desktop ships its own session files** (`<id>.desktop`, `<id>-session`, `<id>-session.target`, `<id>-portals.conf`); Waycore's files in `resources/` are the model.
+- **Shell pieces are separate clients.** Panels, launchers and overlays are ordinary Wayland clients, drawn with any toolkit or graphics API (purple-gfx, GTK4). They talk to the compositor through protocols (section 9), never by linking into it.
+
 ## 7. Window decorations
 
 Waycore draws server-side decorations (SSD) for every client that accepts them, using a `Decorator` plugin; clients that insist on drawing their own (CSD) are left alone. Decorations are compositor-drawn primitives, not a separate client.
@@ -547,7 +569,8 @@ A Cargo workspace keeps the public API crate free of Smithay types, so plugins n
 ```
 waycore/
 ├── Cargo.toml                 # workspace; smithay pinned by git rev
-├── waycore/                   # the binary: main.rs, CLI flags, backend selection
+├── waycore/                   # library: Builder (startup, CLI flags, backend selection, logging) for any desktop;
+│                              #   binary: plain Waycore; examples/minidesk.rs: template desktop
 ├── crates/
 │   ├── waycore-core/          # Waycore state, Smithay handlers, input, rendering, WindowRegistry
 │   │   ├── src/backend/       # winit.rs (nested), udev.rs (hardware: DRM, libinput, libseat)

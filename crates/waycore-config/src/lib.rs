@@ -1,9 +1,15 @@
 //! Configuration for Waycore.
 //!
-//! The config file is TOML at `$XDG_CONFIG_HOME/waycore/config.toml`
-//! (usually `~/.config/waycore/config.toml`). Every field has a default, so
-//! the file and every table in it are optional. `resources/default-config.toml`
-//! documents all options.
+//! The config file is TOML at `$XDG_CONFIG_HOME/<desktop>/config.toml`
+//! (usually `~/.config/waycore/config.toml`; a desktop built on Waycore uses
+//! its own folder name). Every field has a default, so the file and every
+//! table in it are optional. `resources/default-config.toml` documents all
+//! options.
+//!
+//! **Layered defaults.** A desktop built on Waycore can ship its own
+//! defaults as TOML (say `[plugins] wm = "its-own-wm"`). The user's file is
+//! laid over them: tables merge key by key, any other value (including an
+//! array) replaces the default. See [`Config::from_toml_over`].
 //!
 //! Plugins are chosen in `[plugins]`, and each plugin reads its own table,
 //! `[plugin.<name>]`. [`watch`] notices when the file changes, for live reload.
@@ -278,7 +284,25 @@ impl Config {
     /// Parses a config from TOML text and checks values serde can't
     /// (mode strings, ranges).
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        Self::from_toml_over(&toml::Table::new(), text)
+    }
+
+    /// Like [`Config::from_toml`], but with `text` laid over `defaults` (see
+    /// the module docs, "Layered defaults").
+    pub fn from_toml_over(defaults: &toml::Table, text: &str) -> Result<Self, String> {
+        let user: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut merged = defaults.clone();
+        merge(&mut merged, user);
+        Self::from_table(merged)
+    }
+
+    /// The config when there is no file: just the desktop's defaults.
+    pub fn from_defaults(defaults: &toml::Table) -> Result<Self, String> {
+        Self::from_table(defaults.clone())
+    }
+
+    fn from_table(table: toml::Table) -> Result<Self, String> {
+        let config: Self = table.try_into().map_err(|e: toml::de::Error| e.to_string())?;
         config.validate()?;
         Ok(config)
     }
@@ -298,30 +322,34 @@ impl Config {
         Ok(())
     }
 
-    /// The default config file path: `$XDG_CONFIG_HOME/waycore/config.toml`,
-    /// falling back to `$HOME/.config/waycore/config.toml`.
-    pub fn default_path() -> Option<PathBuf> {
+    /// The default config file path for the desktop called `app` (a folder
+    /// name such as `waycore`): `$XDG_CONFIG_HOME/<app>/config.toml`,
+    /// falling back to `$HOME/.config/<app>/config.toml`.
+    pub fn default_path(app: &str) -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
-        Some(base.join("waycore").join("config.toml"))
+        Some(base.join(app).join("config.toml"))
     }
 
     /// The file to use: `explicit` (from `--config`), else [`Config::default_path`].
-    pub fn resolve_path(explicit: Option<&Path>) -> Option<PathBuf> {
-        explicit.map(Path::to_path_buf).or_else(Self::default_path)
+    pub fn resolve_path(explicit: Option<&Path>, app: &str) -> Option<PathBuf> {
+        explicit
+            .map(Path::to_path_buf)
+            .or_else(|| Self::default_path(app))
     }
 
-    /// Reads and parses the file. A missing file gives the defaults; an
-    /// unreadable or invalid one is an error (with the parser's message).
-    pub fn try_load(path: &Path) -> Result<Self, String> {
+    /// Reads and parses the file, laid over `defaults`. A missing file gives
+    /// the defaults; an unreadable or invalid one is an error (with the
+    /// parser's message).
+    pub fn try_load(path: &Path, defaults: &toml::Table) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml(&text)
+            Ok(text) => Self::from_toml_over(defaults, &text)
                 .map_err(|err| format!("invalid config file {}:\n{err}", path.display())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 tracing::info!(path = %path.display(), "no config file; using defaults");
-                Ok(Self::default())
+                Self::from_defaults(defaults)
             }
             Err(err) => Err(format!("can't read config file {}: {err}", path.display())),
         }
@@ -331,19 +359,42 @@ impl Config {
     ///
     /// Never fails: a broken config must not stop the session from starting.
     /// Errors are logged and the defaults are used instead.
-    pub fn load(path: Option<&Path>) -> Self {
+    ///
+    /// `defaults` are the desktop's own defaults; they are checked when the
+    /// desktop is set up (see `Desktop::with_config_defaults` in
+    /// waycore-core), so falling back to them can't fail. If it somehow
+    /// does, the built-in defaults are used.
+    pub fn load(path: Option<&Path>, defaults: &toml::Table) -> Self {
+        let fallback = || {
+            Self::from_defaults(defaults).unwrap_or_else(|err| {
+                tracing::error!("invalid desktop defaults: {err}\nUsing Waycore's built-in defaults.");
+                Self::default()
+            })
+        };
         let Some(path) = path else {
             tracing::warn!("no config path (neither XDG_CONFIG_HOME nor HOME is set); using defaults");
-            return Self::default();
+            return fallback();
         };
-        match Self::try_load(path) {
+        match Self::try_load(path, defaults) {
             Ok(config) => {
                 tracing::info!(path = %path.display(), "loaded config");
                 config
             }
             Err(err) => {
                 tracing::error!("{err}\nUsing the defaults.");
-                Self::default()
+                fallback()
+            }
+        }
+    }
+}
+
+/// Lays `over` onto `base`: tables merge key by key, anything else replaces.
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, value) => {
+                base.insert(key, value);
             }
         }
     }
@@ -450,12 +501,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("waycore-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
-            Config::try_load(&dir.join("absent.toml")).unwrap(),
+            Config::try_load(&dir.join("absent.toml"), &toml::Table::new()).unwrap(),
             Config::default()
         );
         let broken = dir.join("broken.toml");
         std::fs::write(&broken, "[programs\n").unwrap();
-        assert!(Config::try_load(&broken).is_err());
+        assert!(Config::try_load(&broken, &toml::Table::new()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -506,6 +557,44 @@ mod tests {
                 .xwayland
                 .enabled
         );
+    }
+
+    #[test]
+    fn user_file_is_laid_over_desktop_defaults() {
+        let defaults: toml::Table = toml::from_str(
+            r#"
+            [plugins]
+            wm = "desk-wm"
+            input_filters = ["desk-keys"]
+            [programs]
+            terminal = ["desk-term"]
+            [plugin.desk-wm]
+            gap = 8
+            border = 2
+            "#,
+        )
+        .unwrap();
+        // No file: the desktop's defaults, with Waycore's for everything else.
+        let config = Config::from_defaults(&defaults).unwrap();
+        assert_eq!(config.plugins.wm, "desk-wm");
+        assert_eq!(config.input, Input::default());
+        // A file: tables merge key by key, arrays and values replace.
+        let config = Config::from_toml_over(
+            &defaults,
+            r#"
+            [plugins]
+            input_filters = []
+            [plugin.desk-wm]
+            gap = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.plugins.wm, "desk-wm");
+        assert!(config.plugins.input_filters.is_empty());
+        assert_eq!(config.programs.terminal, ["desk-term"]);
+        let wm = &config.plugin["desk-wm"];
+        assert_eq!(wm["gap"].as_integer(), Some(0));
+        assert_eq!(wm["border"].as_integer(), Some(2));
     }
 
     #[test]

@@ -22,6 +22,8 @@ Jaden is new to Wayland and low-level display protocols. When you introduce a co
 
 ## Architecture rules
 
+- Waycore is a library first. Desktops ship their own binary through `waycore::Builder` and a `Desktop` (id, name, config defaults); see DESIGN.md section 6, "Building a desktop on Waycore". Never hard-code "waycore" in paths, unit names or environment values: take them from `Desktop`. The IPC socket and `WAYCORE_SOCKET` stay Waycore-named on purpose.
+
 - Mechanism in the core, policy in plugins. Built-in behaviour (the window manager, decorations, keybinds) ships as plugins on the public API.
 - Everything is a `Command`. Keybindings, IPC, D-Bus and plugins all go through the same enum.
 - `waycore-plugin-api` must not depend on `smithay`. Plugins see `WindowId`s and snapshots, never Smithay types.

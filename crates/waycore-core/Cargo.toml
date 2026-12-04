@@ -19,6 +19,7 @@ png.workspace = true
 smithay-drm-extras.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
+toml.workspace = true
 tracing.workspace = true
 xcursor.workspace = true
 zbus.workspace = true

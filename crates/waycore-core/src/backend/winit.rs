@@ -34,13 +34,16 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     utils::{Scale, Transform},
+    wayland::presentation::Refresh,
 };
+use std::time::Duration;
 
 use crate::{
     Waycore,
     backend::Backend,
-    render::{CLEAR_COLOR, cursor_elements, save_screenshot, space_elements},
+    render::{CLEAR_COLOR, cursor_elements, presentation_feedback, save_screenshot, space_elements},
 };
 
 /// Refresh rate we report for the window, in millihertz (60 Hz).
@@ -166,6 +169,7 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
         start_time,
         screenshot_requests,
         ipc,
+        clock,
         ..
     } = state;
     let Backend::Winit(data) = backend else {
@@ -227,8 +231,9 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
             .damage_tracker
             .render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR)
             .context("failed to render the output")?;
-        result.damage.cloned()
+        (result.damage.cloned(), result.states)
     };
+    let (damage, states) = damage;
 
     // Only swap buffers when something changed. `None` damage means the frame
     // is identical to the last one.
@@ -237,6 +242,15 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
             .submit(Some(&damage))
             .context("failed to present the frame")?;
         data.presented_once = true;
+        // Nested, the host compositor decides when the frame is really
+        // shown; "now, at our nominal refresh" is the best estimate.
+        let refresh = Duration::from_micros(1_000_000_000 / REFRESH_MHZ as u64);
+        presentation_feedback(&data.output, space, &states).presented(
+            clock.now(),
+            Refresh::fixed(refresh),
+            0,
+            wp_presentation_feedback::Kind::Vsync,
+        );
         tracing::trace!(age, rects = damage.len(), "frame presented");
     }
     Ok(())

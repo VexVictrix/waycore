@@ -38,7 +38,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmNode,
+            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode,
             compositor::FrameFlags,
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -56,8 +56,10 @@ use smithay::{
         },
         udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
+    desktop::utils::OutputPresentationFeedback,
     input::keyboard::LedState,
     output::{Mode as WlMode, Output, PhysicalProperties},
+    reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     reexports::{
         calloop::{
             EventLoop,
@@ -71,7 +73,8 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
-    utils::{DeviceFd, Scale},
+    utils::{DeviceFd, Monotonic, Scale},
+    wayland::presentation::Refresh,
 };
 use smithay_drm_extras::{
     display_info,
@@ -82,12 +85,17 @@ use crate::{
     Waycore,
     backend::Backend,
     plugins::output_id,
-    render::{CLEAR_COLOR, WaycoreRenderElement, cursor_elements, save_screenshot, space_elements},
+    render::{
+        CLEAR_COLOR, WaycoreRenderElement, cursor_elements, presentation_feedback, save_screenshot,
+        space_elements,
+    },
 };
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
-type OutputManager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
+/// Each queued frame carries its presentation feedback, handed back at vblank.
+type FrameData = Option<OutputPresentationFeedback>;
+type OutputManager = DrmOutputManager<Allocator, Exporter, FrameData, DrmDeviceFd>;
 type Elements = DrmOutputRenderElements<GlesRenderer, WaycoreRenderElement<GlesRenderer>>;
 
 /// Scan-out buffer formats, in order of preference. 8 bits per channel only
@@ -128,7 +136,7 @@ impl Gpu {
 struct OutputSurface {
     output: Output,
     global: GlobalId,
-    drm_output: DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
+    drm_output: DrmOutput<Allocator, Exporter, FrameData, DrmDeviceFd>,
     /// The connector, for its list of modes.
     connector: connector::Info,
     /// A frame is queued and its vblank hasn't arrived yet.
@@ -262,8 +270,8 @@ pub fn register(
         .map_err(insert_err)?;
 
     handle
-        .insert_source(sources.drm, |event, _, state| match event {
-            DrmEvent::VBlank(crtc) => on_vblank(state, crtc),
+        .insert_source(sources.drm, |event, metadata, state| match event {
+            DrmEvent::VBlank(crtc) => on_vblank(state, crtc, metadata),
             DrmEvent::Error(error) => tracing::error!(?error, "DRM error"),
         })
         .map_err(insert_err)?;
@@ -590,16 +598,19 @@ fn render_surface(state: &mut Waycore, crtc: crtc::Handle) {
             .drm_output
             .render_frame(&mut gpu.renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)
         {
-            Ok(result) if !result.is_empty => match surface.drm_output.queue_frame(()) {
-                Ok(()) => {
-                    surface.frame_pending = true;
-                    true
+            Ok(result) if !result.is_empty => {
+                let feedback = presentation_feedback(&output, space, &result.states);
+                match surface.drm_output.queue_frame(Some(feedback)) {
+                    Ok(()) => {
+                        surface.frame_pending = true;
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "couldn't queue a frame");
+                        false
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(?err, "couldn't queue a frame");
-                    false
-                }
-            },
+            }
             Ok(_) => false,
             Err(err) => {
                 tracing::warn!(?err, "couldn't render a frame");
@@ -624,16 +635,44 @@ fn render_surface(state: &mut Waycore, crtc: crtc::Handle) {
     }
 }
 
-/// A monitor showed our last frame: draw the next one if something changed.
-fn on_vblank(state: &mut Waycore, crtc: crtc::Handle) {
+/// A monitor showed our last frame: tell its surfaces when (presentation
+/// time), then draw the next one if something changed.
+fn on_vblank(state: &mut Waycore, crtc: crtc::Handle, metadata: &mut Option<DrmEventMetadata>) {
+    let now = state.clock.now();
     let Backend::Udev(data) = &mut state.backend else {
         return;
     };
     let Some(surface) = data.gpu.surfaces.get_mut(&crtc) else {
         return;
     };
-    if let Err(err) = surface.drm_output.frame_submitted() {
-        tracing::warn!(?err, "frame submission failed");
+    match surface.drm_output.frame_submitted() {
+        Ok(Some(Some(mut feedback))) => {
+            let refresh = surface
+                .output
+                .current_mode()
+                .filter(|m| m.refresh > 0)
+                .map(|m| Refresh::fixed(Duration::from_micros(1_000_000_000 / m.refresh as u64)))
+                .unwrap_or(Refresh::Unknown);
+            let seq = metadata.as_ref().map(|m| u64::from(m.sequence)).unwrap_or(0);
+            // The kernel's vblank timestamp, when it gives a usable one, is
+            // exact; otherwise "now" is close.
+            let hw_time = metadata.as_ref().and_then(|m| match m.time {
+                DrmEventTime::Monotonic(t) if !t.is_zero() => Some(t),
+                _ => None,
+            });
+            use wp_presentation_feedback::Kind;
+            match hw_time {
+                Some(t) => feedback.presented::<_, Monotonic>(
+                    t,
+                    refresh,
+                    seq,
+                    Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                ),
+                None => feedback.presented(now, refresh, seq, Kind::Vsync),
+            }
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(?err, "frame submission failed"),
     }
     surface.frame_pending = false;
     if surface.redraw_needed {

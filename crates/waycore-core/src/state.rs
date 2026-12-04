@@ -172,6 +172,11 @@ pub struct Waycore {
     /// clipboard managers and `wl-copy`/`wl-paste` (`handlers/data_device.rs`).
     pub wlr_data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
+    /// `wp_presentation`: tells apps when their frames reached the screen
+    /// (see `render::presentation_feedback`).
+    pub presentation_state: smithay::wayland::presentation::PresentationState,
+    /// The monotonic clock presentation times are measured on.
+    pub clock: smithay::utils::Clock<smithay::utils::Monotonic>,
     /// `zwlr_layer_shell_v1`: panels, wallpapers, launchers, overlays
     /// (see `handlers/layer_shell.rs`).
     pub layer_shell_state: WlrLayerShellState,
@@ -288,6 +293,9 @@ impl Waycore {
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xwayland_shell_state = smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let clock = smithay::utils::Clock::<smithay::utils::Monotonic>::new();
+        let presentation_state =
+            smithay::wayland::presentation::PresentationState::new::<Self>(&dh, clock.id() as u32);
         let cursor_shape_state = smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
         let wlr_data_control_state = smithay::wayland::selection::wlr_data_control::DataControlState::new::<
             Self,
@@ -350,6 +358,8 @@ impl Waycore {
             xdg_decoration_state,
             xwayland_shell_state,
             layer_shell_state,
+            presentation_state,
+            clock,
             cursor_shape_state,
             wlr_data_control_state,
             ext_data_control_state,

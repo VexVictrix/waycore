@@ -24,18 +24,29 @@ use smithay::{
     backend::renderer::{
         Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
         element::{
-            AsRenderElements, Kind,
+            AsRenderElements, Kind, RenderElementStates, default_primary_scanout_output_compare,
             memory::MemoryRenderBufferRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
     },
-    desktop::{Space, Window, layer_map_for_output, utils::send_frames_surface_tree},
+    desktop::{
+        Space, Window, layer_map_for_output,
+        utils::{
+            OutputPresentationFeedback, send_frames_surface_tree,
+            surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
+            update_surface_primary_scanout_output,
+        },
+    },
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     render_elements,
     utils::IsAlive,
     utils::{Logical, Physical, Point, Scale},
-    wayland::{compositor, shell::wlr_layer::Layer},
+    wayland::{
+        compositor::{self, SurfaceData},
+        shell::wlr_layer::Layer,
+    },
 };
 use waycore_plugin_api::WindowId;
 
@@ -196,6 +207,48 @@ pub fn cursor_elements<R: WaycoreRenderer>(
             }
         }
     }
+}
+
+/// presentation-time: collects the "your frame is on screen" callbacks of
+/// every surface shown on `output` in the frame whose element states are
+/// `states`. The backend calls `presented` on the result once the frame
+/// really reaches the screen (at vblank on hardware), so video players and
+/// games know exactly when each frame was shown.
+///
+/// First records each surface's *primary scanout output* (the monitor that
+/// shows most of it): a surface on two monitors gets its feedback from
+/// that one only.
+pub fn presentation_feedback(
+    output: &Output,
+    space: &Space<Window>,
+    states: &RenderElementStates,
+) -> OutputPresentationFeedback {
+    let update = |surface: &WlSurface, data: &SurfaceData| {
+        update_surface_primary_scanout_output(
+            surface,
+            output,
+            data,
+            None,
+            states,
+            default_primary_scanout_output_compare,
+        );
+    };
+    let flags = |surface: &WlSurface, _: &SurfaceData| {
+        surface_presentation_feedback_flags_from_states(surface, None, states)
+    };
+    let mut feedback = OutputPresentationFeedback::new(output);
+    for window in space.elements() {
+        window.with_surfaces(update);
+        if space.outputs_for_element(window).contains(output) {
+            window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, flags);
+        }
+    }
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.with_surfaces(update);
+        layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, flags);
+    }
+    feedback
 }
 
 impl Waycore {

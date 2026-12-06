@@ -9,5 +9,5 @@ publish.workspace = true
 
 [dependencies]
 waycore-ipc.workspace = true
-waycore-plugin-api.workspace = true
+waycore-api.workspace = true
 serde_json.workspace = true

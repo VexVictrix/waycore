@@ -1,0 +1,27 @@
+[package]
+name = "waydesk"
+description = "Example desktop implementation for testing Waycore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+waycore-core.workspace = true
+
+[features]
+webview = ["dep:waycore-webview", "dep:tracing-subscriber"]
+
+[dependencies.waycore-webview]
+workspace = true
+optional = true
+
+[[example]]
+name = "web-shell"
+required-features = ["webview"]
+
+[dependencies.tracing-subscriber]
+workspace = true
+optional = true

@@ -1,7 +1,7 @@
 # Waycore configuration: reference copy of the defaults.
 #
-# Waycore does NOT read this file. It reads ~/.config/waycore/config.toml
-# (or $XDG_CONFIG_HOME/waycore/config.toml, or `waycore --config <path>`).
+# Waycore does NOT read this file. It reads ~/.config/waydesk/config.toml
+# (or $XDG_CONFIG_HOME/waydesk/config.toml, or `waydesk --config <path>`).
 # Copy this file there and edit it. Every option is optional; the values
 # below are the defaults. The startup log says which file was loaded.
 
@@ -9,6 +9,10 @@
 # Started by Mod+Enter (Super on hardware, Alt when nested).
 # A program and its arguments; not run through a shell.
 terminal = ["gnome-terminal"]
+# Inserted before the app command when launching it inside the terminal.
+# Use ["-e"] for terminals such as xterm, or [] for a wrapper that accepts
+# the app command directly.
+terminal_exec_args = ["--"]
 # Started once at startup, in order, after the session environment is set up.
 # e.g. autostart = [["gnome-terminal"], ["mako"]]
 autostart = []

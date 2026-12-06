@@ -10,10 +10,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
-waycore-config.workspace = true
 waycore-ipc.workspace = true
-waycore-plugin-api.workspace = true
-waycore-plugin-host.workspace = true
+waycore-api.workspace = true
+waycore-plugins.workspace = true
 serde_json.workspace = true
 png.workspace = true
 smithay-drm-extras.workspace = true
@@ -23,6 +22,12 @@ toml.workspace = true
 tracing.workspace = true
 xcursor.workspace = true
 zbus.workspace = true
+
+# Startup, configuration and live reload.
+calloop.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+notify.workspace = true
 
 [dependencies.smithay]
 workspace = true

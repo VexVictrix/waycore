@@ -1,0 +1,9 @@
+package waycore:plugin@0.1.0;
+
+/// The host gives each selected slot its own instance. A configuration reload
+/// drops that instance and loads the file again. Init receives the plugin's
+/// TOML table. Commands are queued only after a successful hook.
+world plugin {
+    use types.{desktop-state, hook, response};
+    export handle: func(state: desktop-state, input: hook) -> result<response, string>;
+}

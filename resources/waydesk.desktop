@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Waydesk
+Comment=A modular, permissive Wayland compositor
+# install.sh replaces this with the installed path.
+Exec=waydesk-session
+Type=Application
+DesktopNames=Waydesk

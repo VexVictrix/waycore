@@ -1,30 +1,28 @@
 [workspace]
 resolver = "3"
 members = [
-    "waycore",
+    "waydesk",
     "waycorectl",
     "crates/waycore-core",
-    "crates/waycore-plugin-api",
-    "crates/waycore-plugin-host",
+    "crates/waycore-api",
+    "crates/waycore-plugins",
     "crates/waycore-ipc",
-    "crates/waycore-config",
-    "plugins/wm-floating",
-    "plugins/deco-basic",
-    "plugins/keybinds",
+    "crates/waycore-webview",
+    "crates/waycore-plugins/wm-floating",
+    "crates/waycore-plugins/deco-basic",
+    "crates/waycore-plugins/keybinds",
+    "crates/waycore-plugins/component",
 ]
-# What a bare `cargo run` / `cargo build` / `cargo test` uses: everything except
-# waycorectl, so `cargo run` starts the compositor. Use `--workspace` to include
-# waycorectl, and `cargo run -p waycorectl` to run it.
+# A bare `cargo run` starts the Waydesk example compositor. Default builds and
+# tests include the four library crates; use `--workspace` to also include the
+# CLI, webview shell client and bundled guest policies. Use
+# `cargo run -p waycorectl` for the CLI.
 default-members = [
-    "waycore",
+    "waydesk",
     "crates/waycore-core",
-    "crates/waycore-plugin-api",
-    "crates/waycore-plugin-host",
+    "crates/waycore-api",
+    "crates/waycore-plugins",
     "crates/waycore-ipc",
-    "crates/waycore-config",
-    "plugins/wm-floating",
-    "plugins/deco-basic",
-    "plugins/keybinds",
 ]
 
 [workspace.package]
@@ -37,13 +35,13 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 waycore-core = { path = "crates/waycore-core" }
-waycore-config = { path = "crates/waycore-config" }
-waycore-plugin-api = { path = "crates/waycore-plugin-api" }
-waycore-plugin-host = { path = "crates/waycore-plugin-host" }
+waycore-api = { path = "crates/waycore-api" }
+waycore-plugins = { path = "crates/waycore-plugins" }
 waycore-ipc = { path = "crates/waycore-ipc" }
-waycore-wm-floating = { path = "plugins/wm-floating" }
-waycore-deco-basic = { path = "plugins/deco-basic" }
-waycore-keybinds = { path = "plugins/keybinds" }
+waycore-webview = { path = "crates/waycore-webview" }
+waycore-wm-floating = { path = "crates/waycore-plugins/wm-floating" }
+waycore-deco-basic = { path = "crates/waycore-plugins/deco-basic" }
+waycore-keybinds = { path = "crates/waycore-plugins/keybinds" }
 
 # Smithay is pinned to a git revision of master (DESIGN.md, decision 1).
 # Bump it deliberately, in its own commit.

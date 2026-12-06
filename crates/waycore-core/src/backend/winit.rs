@@ -43,7 +43,9 @@ use std::time::Duration;
 use crate::{
     Waycore,
     backend::Backend,
-    render::{CLEAR_COLOR, cursor_elements, presentation_feedback, save_screenshot, space_elements},
+    rendering::frame::{
+        CLEAR_COLOR, cursor_elements, presentation_feedback, save_screenshot, space_elements,
+    },
 };
 
 /// Refresh rate we report for the window, in millihertz (60 Hz).
@@ -168,6 +170,7 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
         cursor_status,
         start_time,
         screenshot_requests,
+        screencopy_requests,
         ipc,
         clock,
         ..
@@ -194,7 +197,7 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
 
     // Front to back: the cursor first, then the windows. Building the list
     // needs the renderer (to import textures) but not the window surface.
-    let elements = {
+    let (elements, cursor_count) = {
         let renderer = data.backend.renderer();
         let mut elements = cursor_elements(
             renderer,
@@ -204,8 +207,9 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
             start_time.elapsed(),
             scale,
         );
+        let cursor_count = elements.len();
         elements.extend(space_elements(renderer, space, windows, &data.output, scale));
-        elements
+        (elements, cursor_count)
     };
 
     // `waycorectl screenshot`: drawn offscreen, never read back from the
@@ -224,6 +228,17 @@ fn try_render(state: &mut Waycore) -> anyhow::Result<()> {
             ipc.reply(client, &reply);
         }
     }
+
+    crate::protocols::handlers::screencopy::process(
+        &data.output,
+        screencopy_requests,
+        data.backend.renderer(),
+        &elements,
+        cursor_count,
+        size,
+        scale,
+        clock.now().into(),
+    );
 
     let damage = {
         let (renderer, mut framebuffer) = data.backend.bind().context("failed to bind the window buffer")?;

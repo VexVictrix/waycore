@@ -1,0 +1,15 @@
+[package]
+name = "waycore-deco-basic"
+description = "Basic server-side decorations plugin for Waycore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+waycore-api.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true

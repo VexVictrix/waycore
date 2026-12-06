@@ -1,7 +1,0 @@
-[Desktop Entry]
-Name=Waycore
-Comment=A modular, permissive Wayland compositor
-# install.sh replaces this with the installed path.
-Exec=waycore-session
-Type=Application
-DesktopNames=Waycore

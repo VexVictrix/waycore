@@ -10,8 +10,8 @@ use std::{
     process::ExitCode,
 };
 
+use waycore_api::{WindowId, WindowStateChange};
 use waycore_ipc::{Command, Query, Reply, Request, WindowInfo, encode};
-use waycore_plugin_api::{WindowId, WindowStateChange};
 
 const USAGE: &str = "\
 usage: waycorectl [--json] <command>

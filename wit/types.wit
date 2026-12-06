@@ -1,0 +1,98 @@
+package waycore:plugin@0.1.0;
+
+/// Plain data shared by component plugin roles. Coordinates are logical pixels.
+interface types {
+    record point { x: s32, y: s32 }
+    record size { width: s32, height: s32 }
+    record rect { x: s32, y: s32, width: s32, height: s32 }
+    enum decoration-mode { client-side, server-side }
+    record window {
+        id: u64,
+        app-id: string,
+        title: string,
+        content: rect,
+        frame: rect,
+        focused: bool,
+        maximized: bool,
+        decorations: decoration-mode,
+    }
+    record output {
+        id: u64,
+        name: string,
+        rect: rect,
+        work-area: rect,
+    }
+    record desktop-state {
+        windows: list<window>,
+        outputs: list<output>,
+        focused: option<u64>,
+        cursor: point,
+        nested: bool,
+    }
+    record modifiers { ctrl: bool, alt: bool, shift: bool, logo: bool }
+    record key-event { name: string, keysym: u32, mods: modifiers, pressed: bool }
+    record pointer-event {
+        button: u32,
+        pressed: bool,
+        mods: modifiers,
+        position: point,
+        window: option<u64>,
+    }
+    enum flow { pass, consume }
+    record placement { position: point, size: option<size> }
+    record edges { top: bool, bottom: bool, left: bool, right: bool }
+    record insets { top: s32, right: s32, bottom: s32, left: s32 }
+    record color { r: u8, g: u8, b: u8, a: u8 }
+    variant decoration-action {
+        move, resize(edges), close, maximize, minimize, menu, custom(u32),
+    }
+    record decoration-region { rect: rect, action: decoration-action }
+    record decoration-layout { insets: insets, regions: list<decoration-region> }
+    variant primitive {
+        rect(tuple<rect, color>),
+        rounded-rect(tuple<rect, f32, color>),
+        border(tuple<rect, s32, color>),
+        line(tuple<point, point, f32, color>),
+        circle(tuple<point, f32, color>),
+        text(tuple<point, string, f32, color, s32>),
+    }
+    variant window-request { move(u64), resize(u64), maximize(u64), unmaximize(u64) }
+    enum request-reply { allow, deny }
+    enum window-state-change { minimize, unminimize, maximize, unmaximize, toggle-maximize }
+    record spawn-args { cmd: list<string>, env: list<tuple<string, string>> }
+    record output-config {
+        mode: option<tuple<s32, s32, option<f64>>>,
+        position: option<point>,
+        scale: option<f64>,
+        transform: option<string>,
+    }
+    variant command {
+        spawn(spawn-args), spawn-terminal, spawn-in-terminal(list<string>),
+        quit, reload-config, focus(u64), close(u64), kill(u64),
+        set-geometry(tuple<u64, rect>), move(tuple<u64, point>), raise(u64),
+        set-state(tuple<u64, window-state-change>),
+        begin-interactive-move(u64), begin-interactive-resize(tuple<u64, edges>),
+        set-output-config(tuple<u64, output-config>),
+    }
+    variant event {
+        startup, config-reloaded, window-opened(window), window-closed(u64),
+        window-title-changed(tuple<u64, string>), window-app-id-changed(tuple<u64, string>),
+        focus-changed(tuple<option<u64>, option<u64>>), output-added(output),
+        output-removed(u64), decoration-clicked(tuple<u64, u32>),
+    }
+    enum role { observer, window-manager, decorator, input-filter }
+    /// Role-specific hooks are sent only when configured in that role.
+    variant hook {
+        init(tuple<role, string>), event(event), shutdown,
+        place(window), arrange(u64), request(window-request),
+        mode(tuple<window, option<decoration-mode>>), layout(window),
+        draw(tuple<window, size>), key(key-event), pointer(pointer-event),
+    }
+    /// Return unit for lifecycle and event hooks. Other cases match their hook.
+    variant decision {
+        unit, placement(placement), arrangement(list<tuple<u64, rect>>),
+        request(request-reply), mode(decoration-mode), layout(decoration-layout),
+        drawing(list<primitive>), flow(flow),
+    }
+    record response { decision: decision, commands: list<command> }
+}

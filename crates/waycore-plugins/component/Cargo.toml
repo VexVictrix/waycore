@@ -1,0 +1,24 @@
+[package]
+name = "waycore-bundled-component"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+floating = ["dep:waycore-wm-floating"]
+cascade = ["dep:waycore-wm-floating"]
+decorator = ["dep:waycore-deco-basic"]
+keybinds = ["dep:waycore-keybinds"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = "0.57.1"
+waycore-api.workspace = true
+toml.workspace = true
+waycore-wm-floating = { workspace = true, optional = true }
+waycore-deco-basic = { workspace = true, optional = true }
+waycore-keybinds = { workspace = true, optional = true }

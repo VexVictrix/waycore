@@ -84,7 +84,7 @@ impl Backend {
     }
 
     /// Switches a monitor's mode. Nested, the mode is the window's size.
-    pub fn set_output_mode(&mut self, output: &Output, spec: waycore_config::ModeSpec) {
+    pub fn set_output_mode(&mut self, output: &Output, spec: crate::config::ModeSpec) {
         match self {
             Self::Winit(_) => tracing::debug!("output modes can't be set nested; resize the window instead"),
             Self::Udev(data) => data.set_mode(output, spec),
@@ -92,7 +92,7 @@ impl Backend {
     }
 
     /// Re-applies touchpad and mouse settings (after a config reload).
-    pub fn apply_input_config(&mut self, config: &waycore_config::Input) {
+    pub fn apply_input_config(&mut self, config: &crate::config::Input) {
         if let Self::Udev(data) = self {
             data.apply_input_config(config);
         }

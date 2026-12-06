@@ -1,0 +1,27 @@
+:root { color-scheme: dark; font-family: Inter, Cantarell, system-ui, sans-serif; color: #f4f4fa; --muted: #aca8bf; --accent: #c7b4ff; }
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+button { font: inherit; color: inherit; border: 1px solid #ffffff20; border-radius: 8px; background: #ffffff0b; cursor: pointer; }
+button:hover { background: #ffffff1a; border-color: #c7b4ff80; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.desktop { background: radial-gradient(ellipse at 85% 10%, #68508855, transparent 55%), radial-gradient(ellipse at 15% 100%, #276e7155, transparent 60%), #15131f; }
+.welcome { position: absolute; left: 9vw; top: 24vh; }
+.eyebrow { letter-spacing: .32em; color: var(--accent); font-size: 13px; font-weight: 700; }
+h1 { font-size: clamp(32px, 5vw, 76px); font-weight: 500; letter-spacing: -.05em; line-height: 1.1; margin: 24px 0; }
+p { color: var(--muted); font-size: 15px; }
+.welcome button { padding: 13px 18px; margin-top: 22px; }
+.welcome button span { margin-left: 26px; color: var(--accent); }
+.status { font-size: 12px; margin-top: 16px; }
+.desktop-note { position: absolute; bottom: 80px; right: 40px; color: #aca8bf88; font-size: 12px; }
+.taskbar { display: flex; gap: 12px; align-items: center; padding: 5px 10px; background: #191721; border-top: 1px solid #ffffff16; font-size: 12px; }
+.launcher { width: 36px; height: 36px; flex: none; color: var(--accent); font-weight: 800; font-size: 17px; }
+#windows { display: flex; flex: 1; min-width: 0; gap: 6px; overflow-x: auto; }
+.task { display: flex; min-width: 90px; max-width: 230px; flex: 0 1 200px; border: 1px solid #ffffff10; border-radius: 7px; }
+.task.active { background: #c7b4ff1c; border-color: #c7b4ff65; }
+.task button { border: 0; background: transparent; border-radius: 6px; }
+.task .focus { flex: 1; text-align: left; padding: 9px 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.task .close { color: var(--muted); padding: 0 9px; }
+.task .close:hover { background: #b6466355; color: white; }
+.bar-status { color: #e6a6ac; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+time { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; padding: 0 5px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

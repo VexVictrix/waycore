@@ -194,18 +194,18 @@ Once per vblank per output, Waycore collects *render elements* in back-to-front 
 
 A `render_elements!` macro defines one `WaycoreRenderElement` enum over the element types (surfaces, solid colours, textures for decorations and cursor). Nested, `OutputDamageTracker` renders into the winit window. On hardware, `DrmCompositor` does the same into GBM buffers and can put the cursor or a fullscreen window directly on a hardware plane. After rendering, Waycore calls `send_frame` on each visible surface so clients draw their next frame.
 
-**No graphics API in the core.** `render.rs` is generic over a `WaycoreRenderer` bound: any Smithay renderer that imports client buffers (`ImportAll`) and CPU images (`ImportMem`). Screenshots add `Offscreen` + `ExportMem`. Only `backend/winit.rs` and `backend/udev.rs` name a concrete renderer (`GlesRenderer`) and its EGL details, such as finding the render node for dmabuf feedback. The rest of the core reaches the renderer only through `Backend` methods (`import_dmabuf`). A Pixman fallback or a wgpu renderer (decision 9) is then a backend change. Clients are unaffected either way: they hand over finished buffers, whatever they draw with.
+**No graphics API in the core.** `rendering/frame.rs` is generic over a `WaycoreRenderer` bound: any Smithay renderer that imports client buffers (`ImportAll`) and CPU images (`ImportMem`). Screenshots add `Offscreen` + `ExportMem`. Only `backend/winit.rs` and `backend/udev/` name a concrete renderer (`GlesRenderer`) and its EGL details, such as finding the render node for dmabuf feedback. The rest of the core reaches the renderer only through `Backend` methods (`import_dmabuf`). A Pixman fallback or a wgpu renderer (decision 9) is then a backend change. Clients are unaffected either way: they hand over finished buffers, whatever they draw with.
 
 ### Backends
 
 - **winit (development).** `winit::init::<GlesRenderer>()` returns a window plus renderer; input arrives as winit events. One fake output matches the window size.
 - **udev (hardware).** `LibSeatSession::new()` obtains device access from logind or seatd. `UdevBackend` enumerates GPUs and watches hot-plug. Per GPU: open via the session, create `DrmDevice`, `GbmDevice`, an EGL display, a `GlesRenderer`, and per connected monitor a `DrmCompositor` on a free CRTC. Input: `Libinput::new_with_udev(LibinputSessionInterface::from(session))` + `udev_assign_seat`, wrapped in `LibinputInputBackend`. Session pause/activate events handle VT switching (Ctrl+Alt+F2).
 - **Reference code.** anvil (full-featured) and smallvil (minimal) in the Smithay repo are the best study material; read smallvil first.
-- **As built in M4.** `waycore` picks the backend itself: nested when `WAYLAND_DISPLAY` or `DISPLAY` is set, hardware otherwise; `--backend winit|udev` overrides. The udev backend drives monitors from the primary GPU only, with a plain `GlesRenderer` (no `MultiRenderer`); hybrid laptops whose external ports hang off a second GPU are post-MVP. It renders only when something changed: a monitor with a queued frame waits for that frame's vblank before drawing the next, and when a redraw had no damage, waiting clients get their frame callback one refresh later (so a client committing nothing can't spin the loop). Scan-out uses 8-bit formats; overlay planes are disabled on NVIDIA, as in anvil. Monitor plug and unplug come from udev "changed" events and `DrmScanner`. Decorations are rasterized at the highest scale of the monitors a window is on, so they stay sharp on HiDPI screens.
+- **As built in M4.** `waydesk` picks the backend itself: nested when `WAYLAND_DISPLAY` or `DISPLAY` is set, hardware otherwise; `--backend winit|udev` overrides. The udev backend drives monitors from the primary GPU only, with a plain `GlesRenderer` (no `MultiRenderer`); hybrid laptops whose external ports hang off a second GPU are post-MVP. It renders only when something changed: a monitor with a queued frame waits for that frame's vblank before drawing the next, and when a redraw had no damage, waiting clients get their frame callback one refresh later (so a client committing nothing can't spin the loop). Scan-out uses 8-bit formats; overlay planes are disabled on NVIDIA, as in anvil. Monitor plug and unplug come from udev "changed" events and `DrmScanner`. Decorations are rasterized at the highest scale of the monitors a window is on, so they stay sharp on HiDPI screens.
 
 ## 5. Plugin system
 
-Recommendation: three tiers that share one API. The MVP ships tier 1 (compiled-in Rust plugins) and tier 3 (IPC + Wayland shell clients); tier 2 (sandboxed WebAssembly plugins loaded at runtime) follows once the API has settled.
+Waycore loads its policy plugins as WebAssembly components. Desktop shell programs run as separate Wayland clients.
 
 ### Options considered
 
@@ -218,11 +218,38 @@ Recommendation: three tiers that share one API. The MVP ships tier 1 (compiled-i
 | External process over IPC | A daemon talks JSON over a Unix socket (like sway/Hyprland IPC) | Total isolation, any language, survives compositor restarts | Round-trip latency: fine for reacting to events, too slow for per-frame or per-key decisions |
 | Wayland clients with extra protocols | Bars, docks, launchers are normal apps using layer-shell and friends | The standard Wayland way; reuses existing tools (Waybar, fuzzel, swaybg, mako) | Only for things that are themselves surfaces |
 
-### The tiers
+### Component plugins
 
-1. **Tier 1 — in-process Rust (MVP).** A `Plugin` trait plus role traits (`WindowManager`, `Decorator`, `InputFilter`). Built-ins live in `crates/plugins/*` and are selected in config. This is where the API is designed and dog-fooded.
-2. **Tier 2 — WASM components (post-MVP).** The same API, written once as WIT, hosted by `wasmtime`. Plugins load from `~/.config/waycore/plugins/*.wasm`, run with fuel/epoch limits so a hung plugin is interrupted, and are disabled on a trap instead of crashing the session. This is how third parties write window managers and decorations without rebuilding Waycore.
-3. **Tier 3 — out-of-process.** The *shell* (panels, docks, launchers, wallpaper, notifications, lock screen) is made of ordinary Wayland clients using layer-shell, foreign-toplevel and workspace protocols. Scripts and daemons use the IPC socket or D-Bus. Nothing here can stall a frame.
+The host implements the four plugin roles through `wit/plugin.wit` and `wit/types.wit`. Each configured slot gets its own instance. The component receives a desktop snapshot and a typed hook, then returns a decision and queued commands. The init hook includes the role and the plugin's TOML table. A component has no WASI imports, but can ask Waycore to run programs and perform other commands, so configure only trusted plugins. Instruction and memory limits apply, and a failed hook disables its slot.
+
+Select a component with a `wasm:/absolute/path/to/plugin.wasm` value in `[plugins]`. Use the same full value as a quoted key under `[plugin]` for its configuration. For example:
+
+```toml
+[plugins]
+wm = "wasm:/home/me/.config/waydesk/plugins/floating.wasm"
+input_filters = ["keybinds"]
+
+[plugin."wasm:/home/me/.config/waydesk/plugins/floating.wasm"]
+gap = 8
+```
+
+Use `waycorectl reload` after replacing a component file to create a fresh instance. Existing name-only observer components continue to use `wit/observer.wit`. The bundled policies are built with `resources/build-plugins.sh`. Install `wasm-tools` and the Rust `wasm32-unknown-unknown` target before running the script. The resulting `.wasm` files are stored in `target/plugins` for development and in `share/waycore/plugins` under the install prefix.
+
+A short name such as `keybinds` resolves to `keybinds.wasm` in the `plugins` directory beside the active config, then `WAYCORE_PLUGIN_DIR`, then the installed or build directory. The name also continues to select the same config table, such as `[plugin.keybinds]`.
+
+**Out-of-process shell.** The *shell* (panels, docks, launchers, wallpaper, notifications, lock screen) is made of ordinary Wayland clients using layer-shell, foreign-toplevel and workspace protocols. Scripts and daemons use the IPC socket or D-Bus. Nothing here can stall a frame.
+
+**Webview shell clients.** `waycore-webview` is an optional, separate client library
+using Wry + GTK 3 + WebKitGTK + gtk-layer-shell. It hosts trusted local HTML/CSS/JS
+as background desktops or edge-anchored taskbars on each monitor, including
+monitor hotplug. A bounded asynchronous bridge exposes IPC queries, commands
+and events as `window.waycore`; the event stream reconnects after a disconnect.
+The IPC window list includes minimized windows for taskbar restoration, while
+plugin snapshots continue to contain only visible windows. WebKit never runs
+on the compositor's calloop thread. `waydesk/examples/web-shell.rs` is the
+reference client; `waydesk/webview/` holds its frontend. See [WEBVIEW.md](WEBVIEW.md)
+for dependencies, running it and using the library in another desktop.
+
 
 **Why the shell is not an in-process plugin.** A shell draws lots of UI (text, icons, menus). Writing that inside the compositor means re-inventing a toolkit. As a separate client it can use GTK4 (`gtk4-layer-shell`), Qt, or Rust (`smithay-client-toolkit`, iced), and a crash only restarts the bar. Waycore's job is to give such clients more power than other compositors do, via extra protocols (section 9) and a Waycore-specific protocol for anything missing.
 
@@ -238,11 +265,10 @@ The API has four verbs: plugins **observe** events, **answer** hooks, **issue** 
 - **Observers** are unlimited: they receive events and may issue commands (an auto-tiler for one app, a logger, a "focus follows mouse" helper).
 - **Input filters** run in configured priority order on every key and button; the first to return `Flow::Consume` swallows the event.
 
-### Core traits (tier 1, Rust)
+### Rust policy helpers used by the bundled components
 
 ```rust
 pub trait Plugin: 'static {
-    fn info(&self) -> PluginInfo;  // name, version, API version, roles requested
     fn init(&mut self, cx: &mut Context) -> Result<(), PluginError> { Ok(()) }
     fn on_event(&mut self, cx: &mut Context, event: &Event) {}
     fn shutdown(&mut self, cx: &mut Context) {}
@@ -271,7 +297,7 @@ pub trait InputFilter: Plugin {
 
 `Context` is the plugin's handle to the compositor: `cx.windows()`, `cx.window(id)`, `cx.outputs()`, `cx.active_output()`, `cx.focused()`, `cx.cursor_position()`, `cx.settings()` (e.g. `nested`, to pick the Mod key), `cx.run(Command)` and `cx.config::<T>()` (the plugin's own `[plugin.<name>]` table, deserialized with serde). Plugins log with `tracing`. Plugins never hold references into compositor state; they get a `World` snapshot (`WindowInfo`, `OutputInfo`) and ids. Every hook, the decorator's included, gets a `Context`, so a decorator can read its config and issue commands like any other plugin. `cx.timer` and `cx.spawn_task` are not in API v0.1 yet.
 
-**As built in M3 (API 0.1).** Plugins are created from a `Registry` the binary fills (`registry.add_wm::<Floating>()`); the core never names a plugin. `KeyEvent` carries the key's unshifted Latin xkb name (`"q"`, `"Return"`) so plugins needn't link xkbcommon; filters see presses only, and the release of a consumed key is swallowed by the core. `PointerEvent` (button presses) carries the window under the pointer, frame included. `WindowManager::place` runs when the window's first buffer arrives, so it knows the app's size; `arrange` runs after windows open or close and when an output changes.
+`KeyEvent` carries the key's unshifted Latin xkb name (`"q"`, `"Return"`) so plugins needn't link xkbcommon; filters see presses only, and the release of a consumed key is swallowed by the core. `PointerEvent` (button presses) carries the window under the pointer, frame included. `WindowManager::place` runs when the window's first buffer arrives, so it knows the app's size; `arrange` runs after windows open or close and when an output changes.
 
 ### Events (observable)
 
@@ -293,6 +319,7 @@ Events are queued as state changes and delivered once per event-loop iteration, 
 pub enum Command {
     Spawn { cmd: Vec<String>, env: Vec<(String, String)> },
     SpawnTerminal,                           // programs.terminal (M3)
+    SpawnInTerminal { cmd: Vec<String> },   // programs.terminal + programs.terminal_exec_args
     Quit,
     ReloadConfig,
     Focus(WindowId),
@@ -321,28 +348,27 @@ M3 implements everything above except `SetOutputConfig` (added in M4), `SetKeyma
 - **D-Bus service** `org.waycore.Compositor` on the session bus (via `zbus`): methods mirror commands, signals mirror events. Lets GNOME-style apps and scripts in any language integrate without a custom client. Post-MVP.
 - **Wayland protocols** for shell clients (section 9), plus a `waycore_shell_v1` protocol for privileged extras we add later.
 
-**Versioning.** The API crate (`waycore-plugin-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
+**Versioning.** The API crate (`waycore-api`) carries a semver version. Plugins declare the version they were built against; the host refuses incompatible majors. Events and commands are `#[non_exhaustive]` so adding variants is not a breaking change.
 
 ### Building a desktop on Waycore
 
-Waycore is meant to be the base other desktops build on, Waydesk first. A desktop doesn't fork Waycore; it ships its own small compositor binary that depends on the `waycore` library crate:
+Waycore is meant to be the base other desktops build on, Waydesk first. A desktop doesn't fork Waycore; it ships its own small compositor binary that depends on the `waycore-core` library crate:
 
 ```rust
 let desktop = Desktop::new("waydesk", "Waydesk")
-    .with_config_defaults("[plugins]\nwm = \"waydesk-wm\"\n")?;
-waycore::Builder::new(desktop)
-    .plugins(waycore::builtin_plugins)        // optional: floating, cascade, deco-basic, keybinds
-    .plugins(|r| { r.add_wm::<WaydeskWm>(); }) // its own plugins, on the same public API
+    .with_config_defaults("[plugins]\nwm = \"floating\"\n")?;
+waycore_core::Builder::new(desktop)
     .parse_args()?                            // --config, --backend, --help
     .run()
 ```
 
-`waycore/examples/minidesk.rs` is a working template (`cargo run --example minidesk`).
+`waydesk/src/main.rs` is the example implementation (`cargo run -p waydesk`).
+`waydesk/examples/minidesk.rs` demonstrates custom defaults (`cargo run -p waydesk --example minidesk`).
 
 - **`Desktop`** (in `waycore-core`) holds what differs per desktop. Its `id` names the config folder (`~/.config/<id>/config.toml`), the log folder (`~/.local/state/<id>/<id>.log`), the optional systemd target (`<id>-session.target`) and `XDG_SESSION_DESKTOP`. Its `name` becomes `XDG_CURRENT_DESKTOP`, which the portal matches against `<id>-portals.conf`.
 - **Config defaults.** The desktop's defaults are TOML; the user's file is laid over them (tables merge key by key, other values and arrays replace). They are validated when the binary builds its `Desktop`, so they can't be what stops a session from starting.
 - **Shared across desktops:** the IPC socket and `WAYCORE_SOCKET`, so `waycorectl` works with every desktop built on Waycore.
-- **The desktop ships its own session files** (`<id>.desktop`, `<id>-session`, `<id>-session.target`, `<id>-portals.conf`); Waycore's files in `resources/` are the model.
+- **The desktop ships its own session files** (`<id>.desktop`, `<id>-session`, `<id>-session.target`, `<id>-portals.conf`); Waydesk's files in `resources/` are the model.
 - **Shell pieces are separate clients.** Panels, launchers and overlays are ordinary Wayland clients, drawn with any toolkit or graphics API (purple-gfx, GTK4). They talk to the compositor through protocols (section 9), never by linking into it.
 
 ## 7. Window decorations
@@ -388,11 +414,11 @@ D-Bus is a message bus for local IPC. Programs connect to a bus daemon (dbus-dae
 
 ### Startup sequence
 
-1. **Launch.** A login manager (GDM, SDDM, greetd) starts Waycore from `/usr/share/wayland-sessions/waycore.desktop`, or you run it from a TTY. With systemd-logind, `XDG_RUNTIME_DIR` exists and the user's session bus is already running. On a TTY without one (non-systemd distros), launch via `dbus-run-session waycore`. Waycore checks for `DBUS_SESSION_BUS_ADDRESS` (or `$XDG_RUNTIME_DIR/bus`) and warns loudly if neither exists.
+1. **Launch.** A login manager (GDM, SDDM, greetd) starts Waycore from `/usr/share/wayland-sessions/waydesk.desktop`, or you run it from a TTY. With systemd-logind, `XDG_RUNTIME_DIR` exists and the user's session bus is already running. On a TTY without one (non-systemd distros), launch via `dbus-run-session waydesk`. Waycore checks for `DBUS_SESSION_BUS_ADDRESS` (or `$XDG_RUNTIME_DIR/bus`) and warns loudly if neither exists.
 2. **Seat and devices.** Open a libseat session; take DRM and input devices.
 3. **Socket.** Create `wayland-N`; set in Waycore's own environment: `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP=Waycore`, `XDG_SESSION_DESKTOP=waycore`, `WAYCORE_SOCKET`; later `DISPLAY` when XWayland is up.
 4. **Export.** Call `org.freedesktop.DBus.UpdateActivationEnvironment` on the session bus and `org.freedesktop.systemd1.Manager.SetEnvironment` on the systemd user manager, both via `zbus` (no subprocesses). This is what `dbus-update-activation-environment --systemd …` does.
-5. **Session target (optional, systemd).** Start `waycore-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
+5. **Session target (optional, systemd).** Start `waydesk-session.target`, which `BindsTo=graphical-session.target`, so user services that wait for a graphical session (portals, notification daemons, polkit agents) start.
 6. **Autostart.** Run the `autostart` commands from config, the terminal first. Spawned children inherit Waycore's environment directly.
 7. **Exit.** Stop the target and unset the exported variables, so stale `WAYLAND_DISPLAY` values don't leak into the next session. Logging out sends SIGTERM; Waycore receives SIGTERM, SIGINT and SIGHUP through the event loop and quits cleanly, so this cleanup runs. The signals are blocked before any thread starts (threads inherit the mask, and a thread without it would be killed by the signal's default action), and unblocked again in every spawned app. If `systemd --user` already had any of the variables (another session of the same user, e.g. GNOME on another VT), Waycore remembers those values and restores them on exit instead of unsetting them.
 
@@ -452,7 +478,8 @@ The MVP needs about 15 protocols; most have ready-made Smithay helpers. Mileston
 | `ext-session-lock` | Screen lockers (swaylock) | `session_lock` | Post-MVP |
 | `idle-inhibit`, `ext-idle-notify` | Video players stop screen blanking; idle daemons | `idle_inhibit`, `idle_notify` | Post-MVP |
 | `virtual-keyboard`, `wlr-virtual-pointer` | Automation (wtype, on-screen keyboards) | `virtual_keyboard`; pointer custom | Post-MVP |
-| `ext-image-copy-capture`, `wlr-screencopy` | Screenshots, screen sharing | check Smithay master; may be custom | Post-MVP |
+| `wlr-screencopy` | Screenshots, screen sharing | Custom v3 implementation, shared-memory buffers; offscreen rendering and full-frame damage | Implemented |
+| `ext-image-copy-capture` | Screenshots, screen sharing | Smithay support to evaluate | Post-MVP |
 | `ext-workspace` | Workspace widgets in bars | custom | Post-MVP |
 
 ### Overlays
@@ -509,11 +536,11 @@ Exit: `WAYLAND_DISPLAY=wayland-1 foot` (or `weston-terminal`) opens inside Wayco
 - [x] Keyboard (xkbcommon keymap from config) and pointer; click-to-focus; raise on focus
 - [x] `MoveSurfaceGrab`, `ResizeSurfaceGrab`; honour `xdg_toplevel.move/resize` requests. Also Mod+right-drag resizes from the nearest corner
 - [x] Client cursor surfaces + a default xcursor theme image
-- [x] Hard-coded keybinds: Mod+Enter spawns terminal, Mod+Q closes, Mod+Shift+E quits. They already go through `Command` (`waycore-plugin-api` has a first `WindowId` + `Command`)
+- [x] Hard-coded keybinds: Mod+Enter spawns terminal, Mod+Q closes, Mod+Shift+E quits. They already go through `Command` (`waycore-api` has a first `WindowId` + `Command`)
 
 **Mod key.** Mod is Super on real hardware and Alt when nested (winit backend), as in niri: host desktops keep Super combos and Super+drag for themselves (GNOME moves its own windows with Super+drag). Escape no longer quits; it goes to clients.
 
-**Config (early slice).** `waycore-config` already loads `~/.config/waycore/config.toml` with `[programs] terminal` and `[input.keyboard]` (xkb layout, variant, options, repeat). A missing or invalid file falls back to defaults with a logged error. Live reload remains M3. `resources/default-config.toml` documents every option.
+**Config (early slice).** `waycore_core::config` already loads `~/.config/waydesk/config.toml` with `[programs] terminal` and `[input.keyboard]` (xkb layout, variant, options, repeat). A missing or invalid file falls back to defaults with a logged error. Live reload remains M3. `resources/default-config.toml` documents every option.
 
 ### M2 — Session, D-Bus and real apps
 
@@ -535,8 +562,8 @@ Exit: gnome-terminal opens nested; from it, Nautilus, Firefox and gnome-text-edi
 
 Exit: the window manager, decorations and keybindings are built-in plugins selected in `config.toml`; swapping `wm = "floating"` for a toy `wm = "cascade"` changes placement without touching core code. ✓ (verified nested: saving the config switched placement live, and `decorator = "none"` handed title bars back to the apps)
 
-- [x] `waycore-plugin-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context` (API 0.1; see "As built in M3" in section 6)
-- [x] `PluginHost` (`waycore-plugin-host`): role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin. A missing WM falls back to top-left placement; a missing decorator means every app draws its own
+- [x] `waycore-api` crate: `Plugin`, `WindowManager`, `Decorator`, `InputFilter`, `Event`, `Command`, `WindowInfo`, `Context` (API 0.1; see "As built in M3" in section 6)
+- [x] `PluginHost` (`waycore-plugins`): role slots, observers, priority-ordered input filters, event queue, panic catching (`catch_unwind`) that disables a failing plugin. A missing WM falls back to top-left placement; a missing decorator means every app draws its own
 - [x] Move existing logic into plugins: `wm-floating` (`floating`, plus the toy `cascade`), `keybinds` (bindings from `[plugin.keybinds.bind]`, and Mod+drag), `deco-basic`
 - [x] xdg-decoration negotiation; decoration rendering and hit regions (section 7)
 - [x] Config loading (serde) with live reload on file change (`notify` crate). Plugins restart with the new config; keyboard layout and repeat apply live; a broken file is reported and ignored. `[plugins]` picks plugins, `[plugin.<name>]` is each plugin's own table. Mod+Shift+R and `waycorectl reload` reload by hand
@@ -548,19 +575,19 @@ Exit: the window manager, decorations and keybindings are built-in plugins selec
 
 ### M4 — Real hardware
 
-Exit: choose "Waycore" in GDM/SDDM, log in, land in Waycore with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works. **Not yet verified:** the code is complete and builds, but it has only been run nested. It needs a test from a TTY and from GDM (see "Trying it on hardware" below).
+Exit: choose "Waydesk" in GDM/SDDM, log in, land in Waycore with gnome-terminal open on every monitor setup you own; Ctrl+Alt+F2 and back works. **Not yet verified:** the code is complete and builds, but it has only been run nested. It needs a test from a TTY and from GDM (see "Trying it on hardware" below).
 
-- [x] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer` (`backend/udev.rs`; primary GPU only)
+- [x] libseat session; udev GPU discovery; DRM device, GBM, EGL, `GlesRenderer` (`backend/udev/`; primary GPU only)
 - [x] `DrmCompositor` per connector (via `DrmOutputManager`); mode selection (config, else the monitor's preferred mode); hot-plug of monitors
 - [x] libinput backend; seat assignment; touchpad settings (tap, natural scroll, disable-while-typing, speed) and mouse settings from `[input.touchpad]` / `[input.mouse]`, re-applied on reload. Keyboard LEDs follow Caps Lock / Num Lock. Relative pointer motion is clamped to the monitors and also sent as raw motion (`relative_motion`) for games
 - [x] VT switching: pause/resume on session events; Ctrl+Alt+F1...F12 is handled by the core before any plugin, so no plugin can lock you in
 - [x] Output layout and scale from config (`[output."DP-1"]`: `mode`, `position`, `scale`, `transform`; unlisted monitors go left to right in name order), applied live on reload; `SetOutputConfig` command (overrides last until the next reload). Checked nested: scale 2 applied live
-- [x] `waycore.desktop` session file; `waycore-session` wrapper script (starts `dbus-run-session` when there's no session bus); `waycore-session.target`, started after the environment export and stopped on exit; `resources/install.sh`
-- [x] Crash safety net: every panic is logged with a backtrace; on hardware the log goes to `$XDG_STATE_HOME/waycore/waycore.log` (previous run: `waycore.log.old`). The VT is restored by logind/seatd when Waycore exits, even by panicking. SIGTERM/SIGINT/SIGHUP quit cleanly (verified nested)
+- [x] `waydesk.desktop` session file; `waydesk-session` wrapper script (starts `dbus-run-session` when there's no session bus); `waydesk-session.target`, started after the environment export and stopped on exit; `resources/install.sh`
+- [x] Crash safety net: every panic is logged with a backtrace; on hardware the log goes to `$XDG_STATE_HOME/waydesk/waydesk.log` (previous run: `waydesk.log.old`). The VT is restored by logind/seatd when Waycore exits, even by panicking. SIGTERM/SIGINT/SIGHUP quit cleanly (verified nested)
 
 **Also in M4.** Middle-click paste toggles live on reload (decision 11): turning it off disables the global and takes primary-selection focus away from every app; turning it on creates a fresh global. Frame callbacks now go only to windows on the monitor that drew (windows on no monitor get them from the first one), so apps on two monitors don't redraw twice as often.
 
-**Trying it on hardware.** Build with `cargo build --release --workspace`. From a TTY (Ctrl+Alt+F3, log in): run `target/release/waycore` (it picks the udev backend when no desktop is running); Ctrl+Alt+F2 (or whichever VT GDM is on) goes back, Super+Shift+E quits. For the login screen: `sudo resources/install.sh`, log out, choose "Waycore". If anything goes wrong, the log is in `~/.local/state/waycore/waycore.log`. NVIDIA's driver needs kernel modesetting (`nvidia-drm.modeset=1`, the default on recent drivers) for GBM; `cat /sys/module/nvidia_drm/parameters/modeset` should say `Y`.
+**Trying it on hardware.** Build with `cargo build --release --workspace`. From a TTY (Ctrl+Alt+F3, log in): run `target/release/waydesk` (it picks the udev backend when no desktop is running); Ctrl+Alt+F2 (or whichever VT GDM is on) goes back, Super+Shift+E quits. For the login screen: `sudo resources/install.sh`, log out, choose "Waydesk". If anything goes wrong, the log is in `~/.local/state/waydesk/waydesk.log`. NVIDIA's driver needs kernel modesetting (`nvidia-drm.modeset=1`, the default on recent drivers) for GBM; `cat /sys/module/nvidia_drm/parameters/modeset` should say `Y`.
 
 ### M5 — XWayland
 
@@ -596,7 +623,7 @@ Exit: a week of daily use with Waybar, fuzzel and mako (external shell pieces) a
 - [ ] Check that small passthrough overlays leave a fullscreen game on direct scanout (hardware test)
 
 
-WASM plugin host (tier 2) and WIT API; D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so Waydesk can replace Waybar and fuzzel.
+D-Bus API service; tiling WM plugin; workspaces; fractional scaling; screencopy and screen-cast portal; session lock; input methods; animations as a plugin-driven feature; wgpu renderer research (section 12, decision 9); a layer-shell backend for Purple so Waydesk can replace Waybar and fuzzel.
 
 ## 11. Repository layout
 
@@ -604,46 +631,41 @@ A Cargo workspace keeps the public API crate free of Smithay types, so plugins n
 
 ```
 waycore/
-├── Cargo.toml                 # workspace; smithay pinned by git rev
-├── waycore/                   # library: Builder (startup, CLI flags, backend selection, logging) for any desktop;
-│                              #   binary: plain Waycore; examples/minidesk.rs: template desktop
+├── Cargo.toml                 # workspace; Smithay pinned by git rev
 ├── crates/
-│   ├── waycore-core/          # Waycore state, Smithay handlers, input, rendering, WindowRegistry
-│   │   ├── src/backend/       # winit.rs (nested), udev.rs (hardware: DRM, libinput, libseat)
-│   │   ├── src/outputs.rs     # monitor layout, mode, scale, rotation from config
-│   │   ├── src/handlers/      # one file per protocol: compositor.rs, xdg_shell.rs, ...
-│   │   ├── src/input.rs       # process_input_event, keybindings, Mod key
-│   │   ├── src/grabs/         # MoveSurfaceGrab, ResizeSurfaceGrab
-│   │   ├── src/commands.rs    # apply Commands, focus, spawn, interactive move/resize
-│   │   ├── src/plugins.rs     # snapshots for plugins, placement, maximize, config reload
-│   │   ├── src/decorations.rs # SSD frames: rasterize the decorator's primitives
-│   │   ├── src/ipc.rs         # IPC socket server
-│   │   ├── src/cursor.rs      # xcursor theme image
-│   │   ├── src/render.rs      # render_elements!, per-output render
-│   │   ├── src/session.rs     # env export, D-Bus/systemd via zbus, autostart
-│   │   ├── src/windows.rs     # operations shared by Wayland and X11 windows
-│   │   ├── src/focus.rs       # keyboard focus target: a surface or an X11 window
-│   │   └── src/xwayland.rs    # Xwayland, X11Wm callbacks, clipboard bridging
-│   ├── waycore-plugin-api/    # PUBLIC: traits, Event, Command, WindowInfo, geometry types; no smithay dep
-│   ├── waycore-plugin-host/   # role slots, dispatch, panic isolation; later the wasmtime host
-│   ├── waycore-ipc/           # JSON schema shared by the core's socket server and waycorectl
-│   └── waycore-config/        # serde config types, file watching
-├── plugins/
-│   ├── wm-floating/
-│   ├── deco-basic/
-│   └── keybinds/
+│   ├── waycore-api/           # public traits, commands, events, geometry; no Smithay dependency
+│   ├── waycore-core/          # compositor mechanism and desktop startup
+│   │   ├── src/runtime/     # Builder, desktop identity, logging, session and Wayland listener
+│   │   ├── src/config/      # schema, loading, validation and file watching
+│   │   ├── src/compositor/  # state, initialization, lifecycle, windows, commands and outputs
+│   │   ├── src/input/       # input events, focus, hit testing and interactive grabs
+│   │   ├── src/rendering/   # generic frame composition, decoration rasterization and cursors
+│   │   ├── src/protocols/   # Wayland handlers, client data and XWayland integration
+│   │   ├── src/backend/     # nested winit; udev session, connectors, input and rendering
+│   │   └── src/integration/ # plugin snapshots, dispatch, lifecycle, policy, IPC and config reload
+│   ├── waycore-plugins/       # plugin host, dispatch, panic isolation, Wasmtime runtime
+│   │   ├── component/         # guest adapter for bundled WASM components
+│   │   ├── wm-floating/       # floating and cascade policies
+│   │   ├── deco-basic/        # basic decoration policy
+│   │   └── keybinds/          # keybinding policy
+│   ├── waycore-ipc/           # JSON schema shared by core and waycorectl
+│   └── waycore-webview/       # optional webview shell client; GTK/WebKit stay out of the core
 ├── waycorectl/                # CLI client for the IPC socket
-├── protocols/                 # waycore-shell-v1.xml, waycore-overlay-v1.xml (later)
-├── wit/                       # waycore.wit for WASM plugins (later)
-├── resources/
-│   ├── waycore.desktop        # -> /usr/share/wayland-sessions/
-│   ├── waycore-session        # wrapper script
-│   ├── waycore-session.target # systemd user target
-│   ├── install.sh             # installs binaries, session file and target
-│   ├── waycore-portals.conf   # -> /usr/share/xdg-desktop-portal/
-│   └── default-config.toml
+├── resources/                # plugin build script, example config, Waydesk session and installer
+├── wit/                      # component interfaces: types, full plugins and legacy observers
+├── waydesk/                  # example implementation for testing
+│   ├── src/main.rs           # Desktop + Builder with bundled plugins
+│   ├── examples/minidesk.rs  # custom desktop identity and policy defaults
+│   ├── examples/web-shell.rs # webview desktop and taskbar client (feature: webview)
+│   └── webview/              # sample HTML, CSS and JavaScript
 └── docs/
 ```
+
+The core's crate-root `Builder`, `Desktop`, `BackendKind`, `Waycore` and `ClientState`
+exports remain stable. Previous module paths (for example `waycore_core::state`
+and `waycore_core::render`) are re-exported for compatibility; internal code uses
+the subsystem paths above. The calloop callbacks still share one `Waycore` state;
+these module boundaries organize responsibilities without changing event ordering.
 
 **Key dependencies:** `smithay` (git), `calloop`, `zbus`, `serde` + `toml`, `notify`, `tracing`, `anyhow`/`thiserror`, `xkbcommon`, `cosmic-text` + `tiny-skia` (decoration text), `serde_json` (IPC), `png` (debug screenshots), later `wasmtime`.
 
@@ -654,11 +676,11 @@ All twelve are decided. The table records each choice and what it changes in the
 | # | Decision | Chosen | What it changes |
 | --- | --- | --- | --- |
 | 1 | Smithay dependency | Pinned git revision of `master` | M0 pins a rev in the workspace `Cargo.toml`; bump deliberately |
-| 2 | Config format | TOML | `waycore-config` uses `serde` + `toml`; no embedded scripting language anywhere |
+| 2 | Config format | TOML | `waycore_core::config` uses `serde` + `toml`; no embedded scripting language anywhere |
 | 3 | License | MIT / Apache-2.0 dual | Ship `LICENSE-MIT.txt` and `LICENSE-APACHE.txt`; plugins may use any license |
 | 4 | Default window management | Floating | `wm-floating` is the default WM plugin; tiling comes later as a plugin |
 | 5 | XWayland in the MVP | Yes | Stays in M5 |
-| 6 | Tier-2 plugin runtime | WASM components | `wasmtime` + WIT after the MVP; Lua is out |
+| 6 | Plugin runtime | WASM components | `wasmtime` + WIT |
 | 7 | Shell | Waydesk, your own desktop on Purple / purple-gfx (winit, vello, wgpu), maybe some GTK4 | Waycore provides layer-shell, foreign-toplevel and later `waycore_shell_v1`. winit can't create layer surfaces, so Purple needs a second window backend built on `smithay-client-toolkit` that creates a `zwlr_layer_surface_v1` and gives wgpu its `wl_surface` as a raw window handle. Waybar and fuzzel are used only for testing until then |
 | 8 | Permission model | Fully open | Every global goes to every client; filtering hooks stay in the design for later |
 | 9 | Renderer | wgpu preferred; GLES acceptable | MVP uses Smithay's `GlesRenderer`, because Smithay ships no wgpu renderer. The core is generic over the renderer and only the backends name GLES (section 4, "Rendering"). wgpu becomes a post-MVP research track (below) |

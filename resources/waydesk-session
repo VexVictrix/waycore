@@ -1,0 +1,18 @@
+#!/bin/sh
+# Starts a Waydesk session. Login managers (GDM, SDDM, greetd) run this
+# through waydesk.desktop; from a TTY, run it yourself.
+#
+# Without a D-Bus session bus (a TTY on a distro without systemd-logind's
+# user bus), gnome-terminal and most desktop apps can't start, so we start
+# one with dbus-run-session.
+
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ ! -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Waydesk
+export XDG_SESSION_DESKTOP=waydesk
+
+# --backend udev: never nest, even if a stale DISPLAY was inherited.
+exec waydesk --backend udev "$@"

@@ -1,0 +1,6 @@
+// Compatibility world for existing observers that receive only event names.
+package waycore:plugin@0.1.0;
+
+world observer {
+    export on-event: func(event: string);
+}

@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-pub use waycore_plugin_api::{Command, Event, OutputInfo, WindowInfo};
+pub use waycore_api::{Command, Event, OutputInfo, WindowInfo};
 
 /// The environment variable that holds the socket path.
 pub const SOCKET_ENV: &str = "WAYCORE_SOCKET";
@@ -79,7 +79,7 @@ pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use waycore_plugin_api::WindowId;
+    use waycore_api::WindowId;
 
     use super::*;
 

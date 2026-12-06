@@ -8,6 +8,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-waycore-plugin-api.workspace = true
+waycore-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
